@@ -85,7 +85,9 @@ def test_tv_subscriptions(db_manager):
 def test_sent_episode_notifications(db_manager):
     user_id = 999
     show_id = 123
+    other_show_id = 456
     db_manager.add_tv_show_subscription(user_id, show_id, "Test Show", "/path.jpg")
+    db_manager.add_tv_show_subscription(user_id, other_show_id, "Other Show", "/other.jpg")
 
     # Initially not notified
     assert db_manager.has_user_been_notified_for_episode(user_id, show_id, "tvmaze:3599626") is False
@@ -99,6 +101,7 @@ def test_sent_episode_notifications(db_manager):
     assert db_manager.has_user_been_notified_for_episode(user_id, show_id, "tvmaze:3599626") is True
     assert db_manager.has_user_been_notified_for_episode_by_number(user_id, show_id, 3, 8) is True
     assert db_manager.has_user_been_notified_for_episode_by_number(user_id, show_id, 3, 9) is False
+    assert db_manager.has_user_been_notified_for_episode_by_number(user_id, other_show_id, 3, 8) is False
 
 
 def test_sent_episode_notifications_migration_from_old_schema(tmp_path):

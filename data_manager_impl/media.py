@@ -191,7 +191,7 @@ class MediaMixin:
 
     def has_user_been_notified_for_episode_by_number(self, user_id: int, show_tmdb_id: int, season_number: int, episode_number: int) -> bool:
         """
-        Checks if a user has been notified for an episode based on season/episode number.
+        Checks if a user has been notified for a show's season/episode number.
         Useful for robustness across different data providers (TMDB vs TVMaze) where IDs might differ.
         """
         if not (isinstance(season_number, int) and isinstance(episode_number, int) and season_number > 0 and episode_number > 0):
@@ -199,13 +199,15 @@ class MediaMixin:
         user_id_str = str(user_id)
         query = """
         SELECT 1 FROM sent_episode_notifications
-        WHERE user_id = :user_id 
-          AND season_number = :season_number 
+        WHERE user_id = :user_id
+          AND show_tmdb_id = :show_tmdb_id
+          AND season_number = :season_number
           AND episode_number = :episode_number
         LIMIT 1
         """
         params = {
             "user_id": user_id_str,
+            "show_tmdb_id": show_tmdb_id,
             "season_number": season_number,
             "episode_number": episode_number
         }
