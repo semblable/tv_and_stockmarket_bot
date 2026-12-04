@@ -8,6 +8,7 @@ from datetime import datetime, date, time
 import logging
 import typing
 from utils.paginator import BasePaginatorView, SelectionView, NUMBER_EMOJIS
+from utils.timezone_utils import DEFAULT_DND_START_TIME, DEFAULT_DND_END_TIME
 
 logger = logging.getLogger(__name__)
 
@@ -527,8 +528,8 @@ class MoviesCog(commands.Cog, name="Movies"):
                     continue
 
                 dnd_enabled = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, 'dnd_enabled', False)
-                dnd_start_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, 'dnd_start_time', "00:00")
-                dnd_end_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, 'dnd_end_time', "00:00")
+                dnd_start_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, 'dnd_start_time', DEFAULT_DND_START_TIME)
+                dnd_end_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, 'dnd_end_time', DEFAULT_DND_END_TIME)
                 
                 try:
                     dnd_start_time_obj = datetime.strptime(dnd_start_str, '%H:%M').time()

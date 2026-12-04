@@ -4,7 +4,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bot import _rate_limit, bot, flask_app
+from bot import ReportWebhookRequestHandler, _rate_limit, bot, flask_app, run_flask
 import config
 
 
@@ -50,6 +50,37 @@ def test_health_endpoint(webhook_client):
     res_health = webhook_client.get("/health")
     assert res_health.status_code == 200
     assert b"Bot is alive and kicking!" in res_health.data
+
+
+def test_flask_uses_webhook_safe_access_logging(monkeypatch):
+    run = MagicMock()
+    monkeypatch.setattr(flask_app, "run", run)
+    run_flask()
+    assert run.call_args.kwargs["request_handler"] is ReportWebhookRequestHandler
+
+
+@pytest.mark.parametrize("route", ["/webhook/report/", "/webhook/%72eport/", "/webhook//report/"])
+def test_webhook_request_logs_redact_credentials(caplog, route):
+    handler = ReportWebhookRequestHandler.__new__(ReportWebhookRequestHandler)
+    handler.client_address = ("127.0.0.1", 12345)
+    handler.command = "POST"
+    handler.request_version = "HTTP/1.1"
+    handler.path = f"{route}dummy-webhook-credential?param=private-value"
+    handler.requestline = f"{handler.command} {handler.path} {handler.request_version}"
+
+    with caplog.at_level("INFO", logger="werkzeug"):
+        handler.log_request(202, 12)
+        handler.log_error("Bad request syntax (%r)", handler.requestline)
+        handler.path = "/health"
+        handler.requestline = "GET /health HTTP/1.1"
+        handler.command = "GET"
+        handler.log_request(200, 10)
+
+    assert '"/webhook/report/[redacted]" 202 12' in caplog.text
+    assert "Report webhook request details redacted" in caplog.text
+    assert '"GET /health HTTP/1.1" 200 10' in caplog.text
+    assert "dummy-webhook-credential" not in caplog.text
+    assert "private-value" not in caplog.text
 
 
 def test_webhook_report_json_success(webhook_client):

@@ -20,6 +20,8 @@ except Exception:  # pragma: no cover
 # The tz resolvers below (_cet_tzinfo/_tzinfo_from_name/_parse_hhmm_*) are kept
 # local on purpose — they have productivity-specific semantics.
 from utils.timezone_utils import (
+    DEFAULT_DND_START_TIME,
+    DEFAULT_DND_END_TIME,
     utc_now as _utc_now,
     sqlite_utc_timestamp as _sqlite_utc_timestamp,
     parse_sqlite_utc_timestamp as _parse_sqlite_utc_timestamp,
@@ -632,10 +634,10 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                 return False
 
             dnd_start_str = await self.bot.loop.run_in_executor(
-                None, self.db_manager.get_user_preference, user_id, "dnd_start_time", "00:00"
+                None, self.db_manager.get_user_preference, user_id, "dnd_start_time", DEFAULT_DND_START_TIME
             )
             dnd_end_str = await self.bot.loop.run_in_executor(
-                None, self.db_manager.get_user_preference, user_id, "dnd_end_time", "00:00"
+                None, self.db_manager.get_user_preference, user_id, "dnd_end_time", DEFAULT_DND_END_TIME
             )
             try:
                 start_t = datetime.strptime(dnd_start_str, "%H:%M").time()

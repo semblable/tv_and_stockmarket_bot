@@ -13,6 +13,7 @@ import tempfile
 import datetime
 
 import config
+from utils.timezone_utils import DEFAULT_DND_START_TIME, DEFAULT_DND_END_TIME
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +62,8 @@ def create_settings_embed(ctx, user_preferences, weather_schedules):
     # Do Not Disturb (DND)
     dnd_enabled = user_preferences.get('dnd_enabled', False)
     dnd_status = "🌙 Active" if dnd_enabled else "☀️ Inactive"
-    dnd_start = user_preferences.get('dnd_start_time', "22:00")
-    dnd_end = user_preferences.get('dnd_end_time', "07:00")
+    dnd_start = user_preferences.get('dnd_start_time', DEFAULT_DND_START_TIME)
+    dnd_end = user_preferences.get('dnd_end_time', DEFAULT_DND_END_TIME)
 
     dnd_value = (
         f"Suppress notifications during specified times.\n"
@@ -201,8 +202,8 @@ class SettingsCog(commands.Cog, name="Settings"):
         preferences = {
             "tv_show_dm_overview": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "tv_show_dm_overview", True),
             "dnd_enabled": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_enabled", False),
-            "dnd_start_time": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_start_time", "22:00"),
-            "dnd_end_time": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_end_time", "07:00"),
+            "dnd_start_time": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_start_time", DEFAULT_DND_START_TIME),
+            "dnd_end_time": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_end_time", DEFAULT_DND_END_TIME),
             "weather_default_location": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "weather_default_location", "Not Set"),
             "timezone": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "timezone", "Europe/Warsaw"),
             "report_webhook_base_url": await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "report_webhook_base_url", None),
@@ -354,9 +355,6 @@ class SettingsCog(commands.Cog, name="Settings"):
 
         if setting_lower == "on":
             await self.bot.loop.run_in_executor(None, self.db_manager.set_user_preference, user_id, "dnd_enabled", True)
-            # Ensure times exist if enabling DND globally
-            _ = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_start_time", "22:00")
-            _ = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_end_time", "07:00")
             await ctx.send("🌙 Do Not Disturb (DND) is now **Active**.")
         elif setting_lower == "off":
             await self.bot.loop.run_in_executor(None, self.db_manager.set_user_preference, user_id, "dnd_enabled", False)

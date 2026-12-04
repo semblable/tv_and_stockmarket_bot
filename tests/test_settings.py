@@ -2,6 +2,7 @@ import pytest
 import gzip
 import discord
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
+from cogs.reminders import RemindersCog
 from cogs.settings import timezone_autocomplete, POPULAR_TIMEZONES, _generate_backup_archive, SettingsCog
 import config
 
@@ -36,6 +37,40 @@ def test_generate_backup_archive(db_manager):
     # Decompress to verify it's a valid SQLite archive
     decompressed = gzip.decompress(data)
     assert decompressed[:15] == b"SQLite format 3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_enabled", [False, True])
+async def test_reminders_apply_the_default_dnd_window(db_manager, already_enabled):
+    import asyncio
+    from datetime import datetime
+
+    user_id = 123
+    bot = MagicMock(loop=asyncio.get_running_loop())
+    settings = SettingsCog(bot, db_manager)
+    reminders = RemindersCog(bot, db_manager)
+    ctx = MagicMock(send=AsyncMock())
+    ctx.author.id = user_id
+
+    if already_enabled:
+        assert db_manager.set_user_preference(user_id, "dnd_enabled", True)
+    else:
+        await settings.set_dnd.callback(settings, ctx, dnd_setting="on")
+
+    with patch("cogs.reminders.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 12, 4, 23)
+        assert await reminders._is_user_in_dnd(user_id)
+        clock.now.return_value = datetime(2026, 12, 5, 6, 59)
+        assert await reminders._is_user_in_dnd(user_id)
+        clock.now.return_value = datetime(2026, 12, 5, 7)
+        assert not await reminders._is_user_in_dnd(user_id)
+
+        await settings.set_dnd.callback(settings, ctx, dnd_setting="12:00-14:00")
+        await settings.set_dnd.callback(settings, ctx, dnd_setting="on")
+        clock.now.return_value = datetime(2026, 12, 5, 13)
+        assert await reminders._is_user_in_dnd(user_id)
+        clock.now.return_value = datetime(2026, 12, 5, 23)
+        assert not await reminders._is_user_in_dnd(user_id)
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ import aiohttp
 from api_clients.openweathermap_client import get_weather_data
 from config import OPENWEATHERMAP_API_KEY, TMDB_API_KEY # To check if they're configured
 from api_clients.tmdb_client import get_upcoming_movies, get_tv_on_the_air, get_poster_url
+from utils.timezone_utils import DEFAULT_DND_START_TIME, DEFAULT_DND_END_TIME
 
 logger = logging.getLogger(__name__)
 
@@ -235,10 +236,10 @@ class Utility(commands.Cog):
                 )
                 if dnd_enabled:
                     dnd_start_str = await self.bot.loop.run_in_executor(
-                        None, self.bot.db_manager.get_user_preference, user_id, "dnd_start_time", "00:00"
+                        None, self.bot.db_manager.get_user_preference, user_id, "dnd_start_time", DEFAULT_DND_START_TIME
                     )
                     dnd_end_str = await self.bot.loop.run_in_executor(
-                        None, self.bot.db_manager.get_user_preference, user_id, "dnd_end_time", "00:00"
+                        None, self.bot.db_manager.get_user_preference, user_id, "dnd_end_time", DEFAULT_DND_END_TIME
                     )
                     try:
                         start_t = datetime.datetime.strptime(str(dnd_start_str), "%H:%M").time()

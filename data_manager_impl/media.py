@@ -154,10 +154,12 @@ class MediaMixin:
         normalized_id, legacy_int = self._normalize_episode_notification_id(episode_tmdb_id)
         if normalized_id is None:
             return False
-        # Match by (user_id, episode_tmdb_id) as episode ID is globally unique per provider
+        # Only IDs with a provider namespace are safe to match across shows.
         query = """
         SELECT 1 FROM sent_episode_notifications
-        WHERE user_id = :user_id AND (
+        WHERE user_id = :user_id
+          AND (:has_provider OR show_tmdb_id = :show_tmdb_id)
+          AND (
             episode_tmdb_id = :episode_tmdb_id
             OR episode_tmdb_id = :episode_tmdb_id_str
         )
@@ -165,6 +167,8 @@ class MediaMixin:
         """
         params = {
             "user_id": user_id_str,
+            "show_tmdb_id": show_tmdb_id,
+            "has_provider": ":" in str(normalized_id),
             "episode_tmdb_id": normalized_id,
             "episode_tmdb_id_str": str(normalized_id)
         }
@@ -172,18 +176,23 @@ class MediaMixin:
         if result:
             return True
 
-        # Backwards-compat: older rows stored raw integer ids (no provider prefix).
+        # Historical numeric IDs can overlap across providers, so match within the show.
         if legacy_int is not None:
             result2 = self._execute_query(
                 """
                 SELECT 1 FROM sent_episode_notifications
-                WHERE user_id = :user_id AND (
+                WHERE user_id = :user_id AND show_tmdb_id = :show_tmdb_id AND (
                     episode_tmdb_id = :legacy_id
                     OR episode_tmdb_id = :legacy_id_str
                 )
                 LIMIT 1
                 """,
-                {"user_id": user_id_str, "legacy_id": legacy_int, "legacy_id_str": str(legacy_int)},
+                {
+                    "user_id": user_id_str,
+                    "show_tmdb_id": show_tmdb_id,
+                    "legacy_id": legacy_int,
+                    "legacy_id_str": str(legacy_int),
+                },
                 fetch_one=True,
             )
             return bool(result2)

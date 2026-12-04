@@ -104,6 +104,23 @@ def test_sent_episode_notifications(db_manager):
     assert db_manager.has_user_been_notified_for_episode_by_number(user_id, other_show_id, 3, 8) is False
 
 
+def test_legacy_episode_id_only_matches_the_same_show(db_manager):
+    user_id = 999
+    first_show = 123
+    second_show = 456
+    assert db_manager.add_tv_show_subscription(user_id, first_show, "First Show", None)
+    assert db_manager.add_tv_show_subscription(user_id, second_show, "Second Show", None)
+    assert db_manager.add_sent_episode_notification(user_id, first_show, 999, 2, 1)
+
+    for episode_id in (999, "999", "tvmaze:999", "tmdb:999"):
+        assert db_manager.has_user_been_notified_for_episode(user_id, first_show, episode_id)
+        assert not db_manager.has_user_been_notified_for_episode(user_id, second_show, episode_id)
+
+    assert db_manager.add_sent_episode_notification(user_id, first_show, "tvmaze:1000", 2, 2)
+    assert db_manager.has_user_been_notified_for_episode(user_id, second_show, "tvmaze:1000")
+    assert not db_manager.has_user_been_notified_for_episode(user_id, second_show, "tmdb:1000")
+
+
 def test_sent_episode_notifications_migration_from_old_schema(tmp_path):
     import sqlite3
     from unittest.mock import patch

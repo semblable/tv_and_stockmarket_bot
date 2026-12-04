@@ -12,6 +12,7 @@ from discord.ext import commands, tasks
 
 from api_clients import openlibrary_client
 from utils.chart_utils import get_weekly_reading_chart_image
+from utils.timezone_utils import DEFAULT_DND_START_TIME, DEFAULT_DND_END_TIME
 
 logger = logging.getLogger(__name__)
 
@@ -249,8 +250,8 @@ class ReadingProgressCog(commands.Cog, name="Reading"):
             dnd_enabled = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_enabled", False)
             if not dnd_enabled:
                 return False
-            dnd_start_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_start_time", "00:00")
-            dnd_end_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_end_time", "00:00")
+            dnd_start_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_start_time", DEFAULT_DND_START_TIME)
+            dnd_end_str = await self.bot.loop.run_in_executor(None, self.db_manager.get_user_preference, user_id, "dnd_end_time", DEFAULT_DND_END_TIME)
             try:
                 dnd_start = datetime.strptime(str(dnd_start_str), "%H:%M").time()
                 dnd_end = datetime.strptime(str(dnd_end_str), "%H:%M").time()

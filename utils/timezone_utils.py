@@ -17,6 +17,9 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
+DEFAULT_DND_START_TIME = "22:00"
+DEFAULT_DND_END_TIME = "07:00"
+
 try:
     # Python 3.9+
     from zoneinfo import ZoneInfo  # type: ignore

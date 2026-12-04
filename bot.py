@@ -13,10 +13,13 @@ import asyncio
 import traceback # Added for detailed error logging
 import io
 import base64
+import re
 from flask import Flask, request, jsonify
+from werkzeug.serving import WSGIRequestHandler
 from threading import Thread
 from data_manager import DataManager # For API endpoints
 from typing import Optional
+from urllib.parse import unquote
 import time
 import hmac
 import hashlib
@@ -474,12 +477,31 @@ except Exception as e:
     log.critical(f"CRITICAL: Failed to initialize DataManager: {e}", exc_info=True)
     bot.db_manager = None # Ensure it's None if initialization fails
 
+_REPORT_WEBHOOK_PATH = re.compile(r"/+webhook/+report/+", re.IGNORECASE)
+
+
+class ReportWebhookRequestHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        if _REPORT_WEBHOOK_PATH.search(unquote(self.requestline)):
+            super().log("info", '"/webhook/report/[redacted]" %s %s', code, size)
+            return
+        super().log_request(code, size)
+
+    def log(self, level, message, *args):
+        # Malformed requests and server errors can include the raw request line.
+        rendered = message % args if args else message
+        if _REPORT_WEBHOOK_PATH.search(unquote(rendered)):
+            super().log(level, "Report webhook request details redacted")
+            return
+        super().log(level, message, *args)
+
+
 def run_flask():
     # Use '0.0.0.0' to be accessible externally.
     # Render typically sets the PORT environment variable.
     port = int(os.environ.get("PORT", 5000)) # Default to 5000 if PORT not set
     log.info(f"Starting Flask server on port {port}...")
-    flask_app.run(host='0.0.0.0', port=port)
+    flask_app.run(host='0.0.0.0', port=port, request_handler=ReportWebhookRequestHandler)
 
 # --- Bot Events ---
 @bot.event

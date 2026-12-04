@@ -7,6 +7,7 @@ from api_clients.tmdb_client import TMDBError, TMDBConnectionError, TMDBAPIError
 from datetime import datetime, date, timedelta, timezone
 import calendar
 import asyncio
+import io
 import logging
 import json
 import typing
@@ -1071,7 +1072,9 @@ class TVShows(commands.Cog):
         return sorted_episodes
 
     @staticmethod
-    def _build_monthly_schedule_embed(year: int, month: int, episodes: typing.List[dict], user_display_name: str = "") -> discord.Embed:
+    def _build_monthly_schedule_message(
+        year: int, month: int, episodes: typing.List[dict]
+    ) -> dict[str, discord.Embed | discord.File]:
         month_name = calendar.month_name[month]
         title = f"🗓️ TV Show Calendar: {month_name} {year}"
         embed = discord.Embed(
@@ -1083,9 +1086,9 @@ class TVShows(commands.Cog):
         if not episodes:
             embed.description = f"No new episodes scheduled for your tracked TV shows in **{month_name} {year}**."
             embed.set_footer(text="Data provided by TVMaze & TMDB")
-            return embed
+            return {"embed": embed}
 
-        embed.description = f"Found **{len(episodes)}** episode(s) airing in **{month_name} {year}** across your subscriptions:"
+        embed.description = f"Found **{len(episodes)}** episode(s) airing in **{month_name} {year}** across your subscriptions."
 
         # Group by air_date_obj
         episodes_by_date = {}
@@ -1106,12 +1109,21 @@ class TVShows(commands.Cog):
                 lines.append(f"• **{ep['show_name']}** {ep_code}{ep_name}")
 
             field_val = "\n".join(lines)
-            if len(field_val) > 1024:
-                field_val = field_val[:1020] + "..."
             embed.add_field(name=date_header, value=field_val, inline=False)
 
         embed.set_footer(text=f"Monthly Digest • {len(episodes)} total episodes • Data by TVMaze & TMDB")
-        return embed
+        if len(embed.fields) <= 25 and len(embed) <= 6000 and all(len(field.value) <= 1024 for field in embed.fields):
+            return {"embed": embed}
+
+        calendar_sections = [f"# {title}"]
+        calendar_sections.extend(f"## {field.name}\n{field.value}" for field in embed.fields)
+        calendar_file = discord.File(
+            io.BytesIO("\n\n".join(calendar_sections).encode("utf-8")),
+            filename=f"tv-calendar-{year}-{month:02d}.md",
+        )
+        embed.clear_fields()
+        embed.description += "\n\nThe full release calendar is attached."
+        return {"embed": embed, "file": calendar_file}
 
     @commands.hybrid_command(name="tv_monthly", description="Displays all TV episodes airing in a given month for your subscribed shows.")
     @discord.app_commands.describe(
@@ -1153,8 +1165,11 @@ class TVShows(commands.Cog):
             return
 
         episodes = await self._fetch_monthly_schedule(user_id, target_year, target_month)
-        embed = self._build_monthly_schedule_embed(target_year, target_month, episodes, ctx.author.display_name)
-        await self.send_response(ctx, embed=embed, ephemeral=True)
+        message = self._build_monthly_schedule_message(target_year, target_month, episodes)
+        if ctx.interaction:
+            await ctx.interaction.followup.send(ephemeral=True, **message)
+        else:
+            await ctx.send(**message)
 
     @commands.hybrid_command(name="tv_trending", description="Shows trending TV shows from TMDB.")
     @discord.app_commands.describe(time_window="Time window for trending: 'day' or 'week'. Defaults to 'week'.")
@@ -1667,9 +1682,9 @@ class TVShows(commands.Cog):
                             user = None
 
                     if user:
-                        embed = self._build_monthly_schedule_embed(user_local_now.year, user_local_now.month, episodes, user.display_name)
                         try:
-                            await user.send(embed=embed)
+                            message = self._build_monthly_schedule_message(user_local_now.year, user_local_now.month, episodes)
+                            await user.send(**message)
                             logger.info(f"Sent monthly TV digest for {current_period_key} to user {user_id}.")
                             await self.bot.loop.run_in_executor(
                                 None, self.db_manager.set_user_preference, user_id, "last_sent_tv_monthly_digest", current_period_key

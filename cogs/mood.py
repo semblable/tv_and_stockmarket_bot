@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 # Shared timezone/parse helpers (single source of truth in utils.timezone_utils).
 # Imported under the original underscore names so existing call sites are unchanged.
 from utils.timezone_utils import (
+    DEFAULT_DND_START_TIME,
+    DEFAULT_DND_END_TIME,
     utc_now as _utc_now,
     sqlite_utc_timestamp as _sqlite_utc_timestamp,
     parse_sqlite_utc_timestamp as _parse_sqlite_utc_timestamp,
@@ -153,10 +155,10 @@ class MoodCog(commands.Cog, name="Mood"):
                 return False
 
             dnd_start_str = await self.bot.loop.run_in_executor(
-                None, self.db_manager.get_user_preference, int(user_id), "dnd_start_time", "00:00"
+                None, self.db_manager.get_user_preference, int(user_id), "dnd_start_time", DEFAULT_DND_START_TIME
             )
             dnd_end_str = await self.bot.loop.run_in_executor(
-                None, self.db_manager.get_user_preference, int(user_id), "dnd_end_time", "00:00"
+                None, self.db_manager.get_user_preference, int(user_id), "dnd_end_time", DEFAULT_DND_END_TIME
             )
             try:
                 start_t = datetime.strptime(str(dnd_start_str), "%H:%M").time()
