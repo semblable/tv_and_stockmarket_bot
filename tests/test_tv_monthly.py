@@ -1,6 +1,9 @@
-import pytest
+import asyncio
 from datetime import datetime, date, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
+
+import pytest
 
 from cogs.tv_shows import TVShows
 from utils.timezone_utils import tzinfo_from_name
@@ -114,53 +117,36 @@ async def test_fetch_monthly_schedule():
 
 
 @pytest.mark.asyncio
-async def test_monthly_digest_schedule_conditions():
-    """Verify that digest triggers on 1st of month at >= 09:00 local time and respects dedup key."""
-    mock_bot = MagicMock()
-    mock_bot.loop = MagicMock()
-    mock_bot.loop.run_in_executor = AsyncMock()
+async def test_monthly_digest_schedule_conditions(db_manager):
+    user_id = 123
+    opted_out_user_id = 456
+    assert db_manager.add_tv_show_subscription(user_id, 125988, "Silo", None, 38052)
+    assert db_manager.add_tv_show_subscription(user_id, 108978, "Severance", None, 44933)
+    assert db_manager.add_tv_show_subscription(opted_out_user_id, 125988, "Silo", None, 38052)
+    assert db_manager.set_user_preference(user_id, "timezone", "Europe/Warsaw")
+    assert db_manager.set_user_preference(user_id, "last_sent_tv_monthly_digest", "2026-08")
+    assert db_manager.set_user_preference(opted_out_user_id, "tv_monthly_digest", False)
 
-    mock_db = MagicMock()
-    mock_db.get_all_tv_subscriptions.return_value = [
-        {"user_id": "817792006372851743", "show_tmdb_id": 125988}
-    ]
-
+    user = SimpleNamespace(display_name="Viewer", send=AsyncMock())
     cog = TVShows.__new__(TVShows)
-    cog.bot = mock_bot
-    cog.db_manager = mock_db
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop(), get_user=MagicMock(return_value=user))
+    cog.db_manager = db_manager
+    cog._fetch_monthly_schedule = AsyncMock(return_value=[])
 
-    # 1. On 1st of month at 09:15 CET, should trigger
-    test_now_utc = datetime(2026, 9, 1, 7, 15, tzinfo=timezone.utc)  # 09:15 CEST
+    before_delivery = datetime(2026, 9, 1, 6, 59, tzinfo=timezone.utc)
+    after_delivery = datetime(2026, 9, 1, 7, 15, tzinfo=timezone.utc)
+    with patch("cogs.tv_shows.datetime", wraps=datetime) as mock_dt:
+        mock_dt.now.return_value = before_delivery
+        await cog.check_monthly_tv_digest()
+        user.send.assert_not_awaited()
 
-    mock_user = MagicMock()
-    mock_user.display_name = "Kamil"
-    mock_user.send = AsyncMock()
-    mock_bot.get_user.return_value = mock_user
-
-    async def side_effect(executor, func, *args):
-        if func == mock_db.get_all_tv_subscriptions:
-            return mock_db.get_all_tv_subscriptions()
-        if func == mock_db.get_user_preference:
-            pref_key = args[1]
-            if pref_key == "tv_monthly_digest":
-                return True
-            if pref_key == "timezone":
-                return "Europe/Warsaw"
-            if pref_key == "last_sent_tv_monthly_digest":
-                return "2026-08" # Not sent for 2026-09 yet
-        if func == mock_db.get_user_tv_subscriptions:
-            return [{"show_tmdb_id": 125988, "show_name": "Silo", "show_tvmaze_id": 38052}]
-        if func == mock_db.set_user_preference:
-            return True
-        return []
-
-    mock_bot.loop.run_in_executor.side_effect = side_effect
-
-    with patch("cogs.tv_shows.datetime") as mock_dt:
-        mock_dt.now.return_value = test_now_utc
-        mock_dt.strptime = datetime.strptime
+        mock_dt.now.return_value = after_delivery
+        await cog.check_monthly_tv_digest()
         await cog.check_monthly_tv_digest()
 
-    assert mock_user.send.called
-    sent_embed = mock_user.send.call_args[1]["embed"]
-    assert "September 2026" in sent_embed.title
+    cog._fetch_monthly_schedule.assert_awaited_once_with(user_id, 2026, 9)
+    cog.bot.get_user.assert_called_once_with(user_id)
+    user.send.assert_awaited_once()
+    assert "September 2026" in user.send.await_args.kwargs["embed"].title
+    assert db_manager.get_user_preference(user_id, "last_sent_tv_monthly_digest") == "2026-09"
+    assert db_manager.get_user_preference(opted_out_user_id, "last_sent_tv_monthly_digest") is None

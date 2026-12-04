@@ -1,6 +1,7 @@
 import pytest
 import gzip
-from unittest.mock import AsyncMock, MagicMock, patch
+import discord
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 from cogs.settings import timezone_autocomplete, POPULAR_TIMEZONES, _generate_backup_archive, SettingsCog
 import config
 
@@ -73,7 +74,8 @@ async def test_backup_download_owner(db_manager):
 
 
 @pytest.mark.asyncio
-async def test_monthly_backup_task_sends_on_first_of_month(db_manager):
+@pytest.mark.parametrize("failure", [None, "archive", "dm"])
+async def test_monthly_backup_task_sends_on_first_of_month(db_manager, failure):
     import asyncio
     import datetime
     bot = MagicMock()
@@ -83,12 +85,28 @@ async def test_monthly_backup_task_sends_on_first_of_month(db_manager):
     cog = SettingsCog(bot, db_manager)
 
     fake_now = datetime.datetime(2026, 11, 1, 5, 0, tzinfo=datetime.timezone.utc)
-    with patch("datetime.datetime") as mock_dt, patch.object(config, "TIMER_OWNER_ID", 12345):
+    with (
+        patch("datetime.datetime") as mock_dt,
+        patch.object(config, "TIMER_OWNER_ID", 12345),
+        patch("cogs.settings._generate_backup_archive", wraps=_generate_backup_archive) as generate_archive,
+    ):
         mock_dt.now.return_value = fake_now
+        if failure:
+            if failure == "archive":
+                generate_archive.return_value = None
+            else:
+                mock_owner.send.side_effect = discord.HTTPException(MagicMock(status=503), "Unavailable")
+            await cog.monthly_backup_task()
+
+            assert db_manager.get_user_preference(12345, "last_monthly_backup_sent") is None
+            assert mock_owner.send.await_count == (1 if failure == "dm" else 0)
+            generate_archive.return_value = DEFAULT
+            mock_owner.send.side_effect = None
+            mock_owner.send.reset_mock()
+
         await cog.monthly_backup_task()
 
-        # Should send DM to owner
-        assert mock_owner.send.called
+        mock_owner.send.assert_awaited_once()
         assert "Monthly Database Backup — 2026-11-01" in mock_owner.send.call_args[1]["content"]
 
         # Preference should now be recorded
@@ -144,13 +162,13 @@ async def test_webhook_commands_multiple_tokens(db_manager):
     ctx = MagicMock()
     ctx.author.id = 55555
     ctx.send = AsyncMock()
-    ctx.interaction = None
 
     # 1. Generate default link
     await cog.webhook_link.callback(cog, ctx, name="default", reset=False)
     assert ctx.send.called
     msg1 = ctx.send.call_args[0][0]
     assert "Your report webhook link (`default`)" in msg1
+    assert ctx.send.call_args.kwargs == {"ephemeral": True}
 
     # Extract default token
     hooks = db_manager.get_user_webhooks(55555)
@@ -179,6 +197,7 @@ async def test_webhook_commands_multiple_tokens(db_manager):
     assert "Your Active Webhooks (2)" in list_msg
     assert "default" in list_msg
     assert "linguaread" in list_msg
+    assert ctx.send.call_args.kwargs == {"ephemeral": True}
 
     # 4. Delete linguaread webhook
     ctx.send.reset_mock()
@@ -189,3 +208,33 @@ async def test_webhook_commands_multiple_tokens(db_manager):
     hooks = db_manager.get_user_webhooks(55555)
     assert len(hooks) == 1
     assert "default" in hooks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["webhook_link", "webhook_list", "webhook_reset"])
+@pytest.mark.parametrize("dm_blocked", [False, True])
+async def test_prefix_webhook_details_stay_private(db_manager, command, dm_blocked):
+    import asyncio
+
+    bot = MagicMock(loop=asyncio.get_running_loop())
+    cog = SettingsCog(bot, db_manager)
+    cog.webhook_link.cog = cog
+    ctx = MagicMock(interaction=None)
+    ctx.author.id = 55555
+    ctx.send = AsyncMock()
+    ctx.author.send = AsyncMock()
+    if dm_blocked:
+        ctx.author.send.side_effect = discord.Forbidden(MagicMock(status=403), "DMs unavailable")
+
+    db_manager.set_user_webhook(ctx.author.id, "default", "test-existing-token")
+    await getattr(cog, command).callback(cog, ctx)
+
+    token = db_manager.get_user_webhooks(ctx.author.id)["default"]
+    assert (token != "test-existing-token") == (command == "webhook_reset")
+    ctx.author.send.assert_awaited_once()
+    assert token in ctx.author.send.await_args.args[0]
+    ctx.send.assert_awaited_once()
+    channel_reply = ctx.send.await_args.args[0]
+    assert "/webhook/report/" not in channel_reply
+    assert token not in channel_reply
+    assert ("slash command" if dm_blocked else "sent to your DMs") in channel_reply

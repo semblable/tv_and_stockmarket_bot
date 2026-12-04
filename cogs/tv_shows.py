@@ -160,6 +160,21 @@ class TVShows(commands.Cog):
         return None
 
     @staticmethod
+    def _episode_numbers(ep: dict) -> tuple[int, int]:
+        season = ep.get("season_number")
+        number = ep.get("episode_number")
+        return season if isinstance(season, int) else -1, number if isinstance(number, int) else -1
+
+    @classmethod
+    def _format_episode_label(cls, ep: dict) -> str:
+        season, number = cls._episode_numbers(ep)
+        if number <= 0:
+            return "Unnumbered episode"
+        if season < 0:
+            return f"Episode {number}"
+        return f"S{season:02d}E{number:02d}"
+
+    @staticmethod
     def _format_air_datetime_for_embed(ep: dict) -> str:
         """
         Prefer a precise UTC datetime if present; otherwise fall back to date string.
@@ -1478,7 +1493,7 @@ class TVShows(commands.Cog):
                         logger.error(f"TMDB fallback check failed for show {show_id}: {e}")
 
                 if episodes_to_notify:
-                    episodes_to_notify.sort(key=lambda x: (x.get('season_number', 0), x.get('episode_number', 0)))
+                    episodes_to_notify.sort(key=self._episode_numbers)
                     
                     embed = None
                     is_multi = len(episodes_to_notify) > 1
@@ -1501,12 +1516,10 @@ class TVShows(commands.Cog):
                         
                         for ep in episodes_to_notify[:25]: # Limit to 25 fields to avoid error
                             ep_name = ep.get('name', 'TBA')
-                            ep_season = ep.get('season_number', 0)
-                            ep_num = ep.get('episode_number', 0)
                             ep_air_date = self._format_air_datetime_for_embed(ep)
                             
                             embed.add_field(
-                                name=f"S{ep_season:02d}E{ep_num:02d}",
+                                name=self._format_episode_label(ep),
                                 value=f"\"{ep_name}\"\n{ep_air_date}",
                                 inline=True
                             )
@@ -1520,14 +1533,13 @@ class TVShows(commands.Cog):
                         # Single episode logic (preserved style)
                         ep = episodes_to_notify[0]
                         ep_name = ep.get('name', 'Episode Name TBA')
-                        ep_season = ep.get('season_number', 'S?')
-                        ep_num = ep.get('episode_number', 'E?')
+                        episode_label = self._format_episode_label(ep)
                         ep_air_date_str = self._format_air_datetime_for_embed(ep)
                         source = ep.get('source', 'Unknown')
                         
                         embed = discord.Embed(
                             title=f"📺 New Episode Alert: {actual_show_name_display}",
-                            description=f"**S{ep_season:02d}E{ep_num:02d} - \"{ep_name}\"** has aired!",
+                            description=f"**{episode_label} - \"{ep_name}\"** has aired!",
                             color=discord.Color.green()
                         )
                         embed.add_field(name="Release", value=ep_air_date_str, inline=True)
@@ -1570,12 +1582,14 @@ class TVShows(commands.Cog):
 
                     except discord.Forbidden:
                         logger.warning(f"Could not send DM to user {user_id} (DM disabled or bot blocked).")
+                        continue
                     except discord.HTTPException as e:
                         logger.error(f"HTTP error sending episode DM to user {user_id}: {e}")
+                        continue
                     except Exception as e:
                         logger.error(f"Error sending episode notification to user {user_id}: {e}")
+                        continue
 
-                if episodes_to_notify:
                     # Update last notified episode detail (mostly for display in pagination)
                     # We should prefer to store TMDB-compatible structure if possible, or just generic.
                     # The paginator uses this to display "Last Notified: ...".
@@ -1610,16 +1624,11 @@ class TVShows(commands.Cog):
             if not all_subs:
                 return
 
-            user_ids = set()
-            for sub in all_subs:
-                uid = sub.get("user_id")
-                if uid:
-                    user_ids.add(int(uid))
-
             now_utc = datetime.now(timezone.utc)
 
-            for user_id in user_ids:
+            for user_id_str in all_subs:
                 try:
+                    user_id = int(user_id_str)
                     # Check user preference: tv_monthly_digest (default True)
                     is_enabled = await self.bot.loop.run_in_executor(
                         None, self.db_manager.get_user_preference, user_id, "tv_monthly_digest", True
@@ -1670,7 +1679,7 @@ class TVShows(commands.Cog):
                         except Exception as e:
                             logger.error(f"Error sending monthly TV digest DM to user {user_id}: {e}")
                 except Exception as e:
-                    logger.error(f"Error processing monthly TV digest for user {user_id}: {e}")
+                    logger.error(f"Error processing monthly TV digest for user {user_id_str}: {e}")
 
         except Exception as e:
             logger.error(f"Unexpected error in check_monthly_tv_digest loop: {e}")

@@ -174,6 +174,20 @@ class SettingsCog(commands.Cog, name="Settings"):
         else:
             await ctx.send(content)
 
+    async def _send_webhook_details(self, ctx: commands.Context, content: str) -> None:
+        if ctx.interaction:
+            await self._send_ctx(ctx, content, ephemeral=True)
+            return
+
+        try:
+            await ctx.author.send(content)
+        except discord.HTTPException:
+            await ctx.send("❌ I couldn't send you a DM. Use the slash command to view your webhook details privately.")
+            return
+
+        if ctx.guild is not None:
+            await ctx.send("✅ Webhook details sent to your DMs.")
+
     @commands.hybrid_group(name="settings", aliases=["prefs"], fallback="view")
     async def settings_group(self, ctx: commands.Context):
         """Manage your notification preferences."""
@@ -462,7 +476,7 @@ class SettingsCog(commands.Cog, name="Settings"):
             f"• Use `/settings webhook_link name:{webhook_name} reset:true` to rotate this link.\n"
             "• Use `/settings webhook_list` to view all active webhooks."
         )
-        await self._send_ctx(ctx, message, ephemeral=True)
+        await self._send_webhook_details(ctx, message)
 
     @settings_group.command(name="webhook_list", aliases=["webhooks", "report_webhooks"])
     async def webhook_list(self, ctx: commands.Context):
@@ -492,7 +506,7 @@ class SettingsCog(commands.Cog, name="Settings"):
             lines.append(f"• **{w_name}**: `{link}`")
 
         lines.append("\n*Manage with `/settings webhook_link [name]` or `/settings webhook_delete <name>`.*")
-        await self._send_ctx(ctx, "\n".join(lines), ephemeral=True)
+        await self._send_webhook_details(ctx, "\n".join(lines))
 
     @settings_group.command(name="webhook_delete", aliases=["webhook_remove", "report_webhook_delete"])
     @app_commands.describe(name="Name of the webhook to delete.")
@@ -621,10 +635,6 @@ class SettingsCog(commands.Cog, name="Settings"):
         if last_sent == month_key:
             return
 
-        await self.bot.loop.run_in_executor(
-            None, self.db_manager.set_user_preference, owner_id, "last_monthly_backup_sent", month_key
-        )
-
         try:
             user = self.bot.get_user(owner_id) or await self.bot.fetch_user(owner_id)
             if not user:
@@ -642,6 +652,11 @@ class SettingsCog(commands.Cog, name="Settings"):
                 file=file,
             )
             logger.info(f"Monthly database backup sent to owner {owner_id} for {month_key}.")
+            recorded = await self.bot.loop.run_in_executor(
+                None, self.db_manager.set_user_preference, owner_id, "last_monthly_backup_sent", month_key
+            )
+            if not recorded:
+                logger.error(f"Could not record monthly backup delivery for owner {owner_id} for {month_key}.")
         except Exception as e:
             logger.error(f"Failed to deliver monthly backup to owner: {e}", exc_info=True)
 
