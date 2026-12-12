@@ -164,6 +164,14 @@ class BooksMixin:
                 out.append(wid)
         return out
 
+    def get_user_openlibrary_alert_history(self, user_id: int) -> List[Dict[str, Any]]:
+        return self._execute_query(
+            """SELECT author_id, work_id FROM book_author_user_seen_works
+            WHERE user_id = :user_id AND author_id GLOB 'OL[0-9]*A'""",
+            {"user_id": str(user_id)},
+            fetch_all=True,
+        )
+
     def mark_user_author_work_seen(self, user_id: int, author_id: str, work_id: str) -> bool:
         query = """
         INSERT OR IGNORE INTO book_author_user_seen_works (user_id, author_id, work_id)

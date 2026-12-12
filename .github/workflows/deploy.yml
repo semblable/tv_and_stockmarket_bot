@@ -116,6 +116,7 @@ jobs:
       - name: Create .env file from secret
         env:
           ENV_FILE_CONTENT: ${{ secrets.ENV_FILE }}
+          HARDCOVER_API_TOKEN: ${{ secrets.HARDCOVER_API_TOKEN }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
           FIREBASE_DATABASE_SECRET: ${{ secrets.FIREBASE_DATABASE_SECRET }}
@@ -125,6 +126,7 @@ jobs:
         run: |
           printf '%s' "$ENV_FILE_CONTENT" > .env
           awk '
+            ENVIRON["HARDCOVER_API_TOKEN"] != "" && /^HARDCOVER_API_TOKEN=/ { next }
             /^TMDB_API_KEY=/ { next }
             /^FIREBASE_DATABASE_URL=/ { next }
             /^FIREBASE_DATABASE_SECRET=/ { next }
@@ -136,6 +138,9 @@ jobs:
           ' .env > .env.tmp && mv .env.tmp .env
           echo "WEBHOOK_BASE_URL=https://kamil-bot.duckdns.org" >> .env
           [ -n "$TMDB_API_KEY" ] && echo "TMDB_API_KEY=$TMDB_API_KEY" >> .env
+          if [ -n "$HARDCOVER_API_TOKEN" ]; then
+            printf 'HARDCOVER_API_TOKEN=%s\n' "$HARDCOVER_API_TOKEN" >> .env
+          fi
           [ -n "$FIREBASE_DATABASE_URL" ] && echo "FIREBASE_DATABASE_URL=$FIREBASE_DATABASE_URL" >> .env
           [ -n "$FIREBASE_DATABASE_SECRET" ] && echo "FIREBASE_DATABASE_SECRET=$FIREBASE_DATABASE_SECRET" >> .env
           [ -n "$TIMER_OWNER_ID" ] && echo "TIMER_OWNER_ID=$TIMER_OWNER_ID" >> .env

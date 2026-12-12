@@ -1,6 +1,6 @@
 import logging
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import ValidationError, model_validator
+from pydantic import SecretStr, ValidationError, model_validator
 import os
 
 # Initialize logger. 
@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     TMDB_API_KEY_FILE: str = ""
     ALPHA_VANTAGE_API_KEY: str
     OPENWEATHERMAP_API_KEY: str
+    HARDCOVER_API_TOKEN: SecretStr = SecretStr("")
     SQLITE_DB_PATH: str = "data/app.db"
     WEBHOOK_BASE_URL: str = "https://kamil-bot.duckdns.org"
     WEBHOOK_SHARED_SECRET: str = ""

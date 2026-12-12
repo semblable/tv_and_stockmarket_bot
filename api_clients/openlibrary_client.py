@@ -298,6 +298,43 @@ def search_books(query: str, *, limit: int = 10, timeout_s: float = 10.0) -> Lis
     return out
 
 
+def get_author_releases(author_id: str, *, year: int, limit: int = 25) -> List[Dict[str, Any]]:
+    """Find works whose first indexed publication was in the requested year."""
+    aid = _normalize_author_id(author_id)
+    if not aid:
+        raise ValueError("Invalid author_id")
+
+    works = search_books(f"author_key:{aid} AND first_publish_year:[{year} TO {year}]", limit=limit)
+    return [work for work in works if work["first_publish_year"] == year]
+
+
+def get_work_metadata(work_ids: set[str]) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Look up titles and author names for legacy alert IDs in batches."""
+    ids = sorted({work_id for raw_id in work_ids if (work_id := _normalize_work_id(raw_id))})
+    works = {}
+    for offset in range(0, len(ids), 50):
+        if offset:
+            time.sleep(1)
+        keys = " OR ".join(f"/works/{work_id}" for work_id in ids[offset:offset + 50])
+        data = _request_json(
+            "https://openlibrary.org/search.json",
+            params={"q": f"key:({keys})", "fields": "key,title,author_name", "limit": 50},
+        )
+        docs = data.get("docs") if isinstance(data, dict) else None
+        if not isinstance(docs, list):
+            raise OpenLibraryAPIError("Open Library did not return work titles")
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            work_id = _normalize_work_id(doc.get("key"))
+            title = doc.get("title")
+            if work_id and isinstance(title, str):
+                authors = doc.get("author_name")
+                names = tuple(name for name in authors if isinstance(name, str)) if isinstance(authors, list) else ()
+                works[work_id] = title, names
+    return works
+
+
 def search_authors(query: str, *, limit: int = 10, timeout_s: float = 10.0) -> List[Dict[str, Any]]:
     """
     Uses Open Library's public author search.

@@ -61,6 +61,14 @@ If you prefer not to keep or change the TMDB secret inside `.env`, you can provi
 
 When present, standalone secret files automatically take precedence.
 
+#### Book Release Alerts
+
+Set `HARDCOVER_API_TOKEN` in your local `.env` or as a repository Actions secret to use Hardcover for release alerts. The dedicated Actions secret takes precedence over a token in `ENV_FILE`. [Create a Hardcover token](https://hardcover.app/account/api).
+
+The bot keeps existing author subscriptions and matches them to Hardcover by exact author name. Hardcover alerts use the catalog's work release date, cover the past 60 days, and start with releases dated after the subscription day. Each user gets one alert per Hardcover work, including coauthored books. The bot checks titles against prior Open Library alert history when moving a work to Hardcover.
+
+Open Library provides author search and serves as the alert source when Hardcover is unconfigured or an author match is missing or ambiguous. Open Library alerts use the catalog's first-publication year and look for works first published in the current calendar year.
+
 ---
 
 ## 🚀 Local Development

@@ -1,18 +1,30 @@
 import asyncio
 import logging
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from functools import partial
 from typing import List, Optional
+from unicodedata import normalize
 
 import discord
 from discord.ext import commands, tasks
 
-from api_clients import openlibrary_client
+from api_clients import hardcover_client, openlibrary_client
+from config import settings
 from utils.timezone_utils import DEFAULT_DND_START_TIME, DEFAULT_DND_END_TIME
 
 logger = logging.getLogger(__name__)
 
 NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"]
+HARDCOVER_SEEN_SCOPE = "hardcover"
+HARDCOVER_RELEASE_WINDOW_DAYS = 60
+
+
+def _title_key(title: str) -> str:
+    return " ".join(normalize("NFKC", title).casefold().split())
+
+
+def _hardcover_title_key(author_name: str, title: str) -> str:
+    return f"title:{(_title_key(author_name), _title_key(title))!r}"
 
 
 class AuthorSelectionView(discord.ui.View):
@@ -61,14 +73,7 @@ class AuthorSelectionButton(discord.ui.Button):
 
 
 class BooksCog(commands.Cog, name="Books"):
-    """
-    Subscribe to book authors and get notified when new works appear in Open Library.
-
-    Notes:
-    - Open Library doesn't guarantee "future release" metadata for all titles. As a practical
-      implementation, we notify when a new work shows up under an author's works list compared to
-      what the bot has already seen.
-    """
+    """Notify subscribers of recent book releases."""
 
     def __init__(self, bot: commands.Bot, db_manager):
         self.bot = bot
@@ -296,12 +301,19 @@ class BooksCog(commands.Cog, name="Books"):
         author_id = selected["author_id"]
         author_name = selected.get("name") if isinstance(selected.get("name"), str) else author_id
 
-        # Baseline: mark existing works as "seen" so we only notify for future additions.
+        # Keep the Open Library baseline for users whose authors use the fallback.
         try:
-            works = await self.bot.loop.run_in_executor(None, partial(openlibrary_client.get_author_works, author_id, limit=100))
-            work_ids = [w["work_id"] for w in works if isinstance(w, dict) and isinstance(w.get("work_id"), str)]
-            # Per-user seen (required for correct DND + no duplicates)
-            await self.bot.loop.run_in_executor(None, self.db_manager.mark_user_author_works_seen, user_id, author_id, work_ids)
+            existing = await self.bot.loop.run_in_executor(
+                None, self.db_manager.get_book_author_subscriptions_for_author, author_id
+            )
+            if not any(sub["user_id"] == str(user_id) for sub in existing):
+                works = await self.bot.loop.run_in_executor(
+                    None, partial(openlibrary_client.get_author_releases, author_id, year=datetime.now(timezone.utc).year)
+                )
+                work_ids = [work["work_id"] for work in works]
+                await self.bot.loop.run_in_executor(
+                    None, self.db_manager.mark_user_author_works_seen, user_id, author_id, work_ids
+                )
         except Exception as e:
             logger.warning(f"BooksCog: baseline mark seen failed for author {author_id}: {e}")
 
@@ -310,7 +322,11 @@ class BooksCog(commands.Cog, name="Books"):
             await self.send_response(ctx, "Database error while saving that subscription.", ephemeral=not is_dm)
             return
 
-        await self.send_response(ctx, f"✅ Subscribed to **{author_name}**. I’ll DM you when new titles appear.", ephemeral=not is_dm)
+        await self.send_response(
+            ctx,
+            f"✅ Subscribed to **{author_name}**. I’ll DM you when I find new releases.",
+            ephemeral=not is_dm,
+        )
 
     @commands.hybrid_command(name="book_author_unsubscribe", description="Unsubscribe from an author.")
     @discord.app_commands.describe(author="Author to unsubscribe from")
@@ -385,6 +401,46 @@ class BooksCog(commands.Cog, name="Books"):
             embed.set_footer(text="Some author names were refreshed from Open Library.")
         await self.send_response(ctx, embed=embed, ephemeral=not is_dm)
 
+    async def _get_hardcover_releases(
+        self, author_name: str, today: date, token: str
+    ) -> list[hardcover_client.Release] | None:
+        if not token or not author_name:
+            return None
+        return await self.bot.loop.run_in_executor(
+            None,
+            partial(
+                hardcover_client.get_author_releases,
+                author_name,
+                api_token=token,
+                start=today - timedelta(days=HARDCOVER_RELEASE_WINDOW_DAYS - 1),
+                end=today,
+            ),
+        )
+
+    async def _find_legacy_alerts(
+        self, uid: int, unseen: list[dict],
+        work_cache: dict[str, tuple[str, tuple[str, ...]] | None],
+    ) -> list[dict]:
+        history = await self.bot.loop.run_in_executor(
+            None, self.db_manager.get_user_openlibrary_alert_history, uid
+        )
+        missing_ids = {row["work_id"] for row in history} - work_cache.keys()
+        if missing_ids:
+            works = await self.bot.loop.run_in_executor(None, openlibrary_client.get_work_metadata, missing_ids)
+            work_cache.update(dict.fromkeys(missing_ids))
+            work_cache.update(works)
+        seen_title_keys = set()
+        for row in history:
+            metadata = work_cache[row["work_id"]]
+            if metadata is not None:
+                title, names = metadata
+                seen_title_keys.add(_hardcover_title_key(row["author_id"], title))
+                seen_title_keys.update(_hardcover_title_key(name, title) for name in names)
+        return [
+            work for work in unseen
+            if not work["seen_keys"].isdisjoint(seen_title_keys)
+        ]
+
     @tasks.loop(hours=6)
     async def check_new_books(self):
         if not self.db_manager:
@@ -401,6 +457,10 @@ class BooksCog(commands.Cog, name="Books"):
         author_ids = sorted({s["author_id"] for s in subs if isinstance(s, dict) and isinstance(s.get("author_id"), str)})
 
         dnd_cache: dict[int, bool] = {}
+        today = datetime.now(timezone.utc).date()
+        token = settings.HARDCOVER_API_TOKEN.get_secret_value().strip().removeprefix("Bearer ").strip()
+        hardcover_seen: dict[int, set[str]] = {}
+        legacy_works: dict[str, tuple[str, tuple[str, ...]] | None] = {}
 
         for author_id in author_ids:
             try:
@@ -410,43 +470,96 @@ class BooksCog(commands.Cog, name="Books"):
 
                 author_name = None
                 for s in author_subs:
-                    if isinstance(s.get("author_name"), str) and s["author_name"].strip():
-                        author_name = s["author_name"].strip()
+                    name = s.get("author_name")
+                    if isinstance(name, str) and name.strip() and name.strip().upper() != author_id.upper():
+                        author_name = name.strip()
                         break
+                if token and not author_name:
+                    author_name = await self.bot.loop.run_in_executor(None, openlibrary_client.get_author_name, author_id)
+                releases = await self._get_hardcover_releases(author_name or "", today, token)
                 author_name = author_name or author_id
-
-                works = await self.bot.loop.run_in_executor(
-                    None, partial(openlibrary_client.get_author_works, author_id, limit=25)
-                )
-                work_items = [w for w in works if isinstance(w, dict) and isinstance(w.get("work_id"), str)]
+                if releases is None:
+                    work_items = await self.bot.loop.run_in_executor(
+                        None, partial(openlibrary_client.get_author_releases, author_id, year=today.year)
+                    )
+                    source = "Open Library"
+                    seen_scope = author_id
+                    for work in work_items:
+                        work["url"] = openlibrary_client.work_url(work["work_id"])
+                        work["published"] = str(work["first_publish_year"])
+                else:
+                    work_items = [
+                        {
+                            "work_id": release.work_id,
+                            "title": release.title,
+                            "url": release.url,
+                            "published": release.release_date.isoformat(),
+                            "seen_keys": {
+                                release.work_id,
+                                _hardcover_title_key(author_id, release.title),
+                                *(_hardcover_title_key(name, release.title) for name in release.authors),
+                            },
+                        }
+                        for release in releases
+                    ]
+                    source = "Hardcover"
+                    seen_scope = HARDCOVER_SEEN_SCOPE
                 if not work_items:
                     await asyncio.sleep(0.15)
                     continue
 
-                # Group subscriptions by user_id (DM delivery).
-                user_ids: List[int] = []
+                # Multiple guild subscriptions still share one DM.
+                subscription_dates: dict[int, str] = {}
                 for s in author_subs:
                     gid_s = s.get("guild_id")
                     uid_s = s.get("user_id")
                     if not (isinstance(gid_s, str) and gid_s.isdigit() and isinstance(uid_s, str) and uid_s.isdigit()):
                         continue
                     uid = int(uid_s)
-                    user_ids.append(uid)
-                user_ids = sorted(set(user_ids))
+                    created_at = str(s.get("created_at") or "")[:10]
+                    subscription_dates[uid] = min(created_at, subscription_dates.get(uid, created_at))
 
                 # For each user, compute unseen works and send/mark per-user.
                 # This prevents duplicates and ensures DND doesn't cause permanent misses.
-                for uid in user_ids:
+                for uid, subscribed_on in sorted(subscription_dates.items()):
                     # DND cache
                     if uid not in dnd_cache:
                         dnd_cache[uid] = await self._is_user_in_dnd(uid)
                     if dnd_cache[uid]:
                         continue
 
-                    seen_user = set(
-                        await self.bot.loop.run_in_executor(None, self.db_manager.get_seen_work_ids_for_user_author, uid, author_id)
-                    )
+                    if uid not in hardcover_seen:
+                        hardcover_seen[uid] = set(await self.bot.loop.run_in_executor(
+                            None, self.db_manager.get_seen_work_ids_for_user_author, uid, HARDCOVER_SEEN_SCOPE
+                        ))
+                    if releases is not None:
+                        seen_user = hardcover_seen[uid]
+                    else:
+                        seen_user = set(await self.bot.loop.run_in_executor(
+                            None, self.db_manager.get_seen_work_ids_for_user_author, uid, seen_scope
+                        ))
                     unseen = [w for w in work_items if w["work_id"] not in seen_user]
+                    if releases is None:
+                        unseen = [
+                            w for w in unseen
+                            if _hardcover_title_key(author_name, w["title"]) not in hardcover_seen[uid]
+                            and _hardcover_title_key(author_id, w["title"]) not in hardcover_seen[uid]
+                        ]
+                    elif unseen:
+                        # Hardcover dates have day precision. Start with the day after subscription.
+                        unseen = [w for w in unseen if w["published"] > subscribed_on]
+                        try:
+                            matches = await self._find_legacy_alerts(uid, unseen, legacy_works) if unseen else []
+                        except openlibrary_client.OpenLibraryError as e:
+                            logger.warning(f"BooksCog: Could not compare prior Open Library alerts for user {uid}: {e}")
+                            continue
+                        if matches:
+                            matched_keys = set().union(*(work["seen_keys"] for work in matches))
+                            await self.bot.loop.run_in_executor(
+                                None, self.db_manager.mark_user_author_works_seen, uid, seen_scope, sorted(matched_keys)
+                            )
+                            seen_user.update(matched_keys)
+                            unseen = [w for w in unseen if w["work_id"] not in matched_keys]
                     if not unseen:
                         continue
 
@@ -460,22 +573,26 @@ class BooksCog(commands.Cog, name="Books"):
                     for w in unseen[:10]:  # avoid spam
                         work_id = w["work_id"]
                         title = w.get("title") or "Untitled"
-                        first_publish_date = w.get("first_publish_date")
 
                         embed = discord.Embed(
                             title=f"📚 New title by {author_name}",
                             description=f"**{title}**",
                             color=discord.Color.purple(),
-                            url=openlibrary_client.work_url(work_id),
+                            url=w["url"],
                         )
-                        if isinstance(first_publish_date, str) and first_publish_date.strip():
-                            embed.add_field(name="First publish date", value=first_publish_date.strip(), inline=True)
-                        embed.add_field(name="Open Library", value=f"[View book]({openlibrary_client.work_url(work_id)})", inline=True)
-                        embed.set_footer(text="Source: Open Library")
+                        embed.add_field(name="First published", value=w["published"], inline=True)
+                        embed.add_field(name=source, value=f"[View book]({w['url']})", inline=True)
+                        embed.set_footer(text=f"Source: {source}")
 
                         try:
                             await user.send(embed=embed)
-                            await self.bot.loop.run_in_executor(None, self.db_manager.mark_user_author_work_seen, uid, author_id, work_id)
+                            seen_keys = w.get("seen_keys", {work_id})
+                            seen_user.update(seen_keys)
+                            saved = await self.bot.loop.run_in_executor(
+                                None, self.db_manager.mark_user_author_works_seen, uid, seen_scope, sorted(seen_keys)
+                            )
+                            if not saved:
+                                logger.error(f"BooksCog: Could not save alert history for user {uid} and work {work_id}.")
                         except discord.Forbidden:
                             # User blocked bot / DMs disabled; keep unseen so it can retry if they re-enable.
                             logger.warning(f"BooksCog: Cannot DM user {uid} (Forbidden).")
@@ -485,6 +602,9 @@ class BooksCog(commands.Cog, name="Books"):
                             break
 
                 await asyncio.sleep(0.25)
+            except hardcover_client.HardcoverError as e:
+                logger.warning(f"BooksCog: Hardcover issue for author {author_id}: {e}")
+                await asyncio.sleep(0.5)
             except openlibrary_client.OpenLibraryConnectionError as e:
                 # Open Library is occasionally slow/unreachable. Don't spam tracebacks; just skip.
                 logger.warning(f"BooksCog: Open Library connection issue for author {author_id}: {e}")
