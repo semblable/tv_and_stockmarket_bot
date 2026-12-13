@@ -718,6 +718,48 @@ class DataManagerCore:
         except Exception as e:
             logger.warning(f"Could not create mood_entries indexes: {e}")
 
+        # --- Power Outage Alerts (TAURON Dystrybucja / Katowice) ---
+        create_power_outage_subs_sql = """
+        CREATE TABLE IF NOT EXISTS power_outage_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            city TEXT NOT NULL DEFAULT 'Katowice',
+            street_query TEXT NOT NULL DEFAULT '',
+            street_key TEXT NOT NULL DEFAULT '*',
+            lead_minutes INTEGER NOT NULL DEFAULT 60,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, city, street_key)
+        )
+        """
+        create_table_if_not_exists("power_outage_subscriptions", create_power_outage_subs_sql)
+        try:
+            self._execute_query(
+                "CREATE INDEX IF NOT EXISTS idx_power_outage_subs_user ON power_outage_subscriptions(user_id, city);",
+                commit=True,
+            )
+        except Exception as e:
+            logger.warning(f"Could not create power_outage_subscriptions indexes: {e}")
+
+        create_power_outage_notifs_sql = """
+        CREATE TABLE IF NOT EXISTS power_outage_notifications (
+            user_id TEXT NOT NULL,
+            outage_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            reminded_start_at TEXT,
+            last_end_at TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, outage_id)
+        )
+        """
+        create_table_if_not_exists("power_outage_notifications", create_power_outage_notifs_sql)
+        try:
+            self._execute_query(
+                "CREATE INDEX IF NOT EXISTS idx_power_outage_notifs_end ON power_outage_notifications(last_end_at);",
+                commit=True,
+            )
+        except Exception as e:
+            logger.warning(f"Could not create power_outage_notifications indexes: {e}")
+
         logger.info("Database initialization check complete.")
 
     # -------------------------

@@ -151,6 +151,7 @@ INITIAL_EXTENSIONS = [
     "cogs.mood",  # Optional mood tracking + daily reminder (opt-in)
     "cogs.timer",  # Owner-only timer commands via direct Firebase access
     "cogs.clockify",  # Per-user Clockify time-tracking integration
+    "cogs.power_outages",  # Katowice power outage checks & DM alerts (TAURON Dystrybucja)
     # "cogs.help" # Not loaded as a cog, but assigned directly
 ]
 

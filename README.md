@@ -21,6 +21,11 @@ A comprehensive Discord bot that combines entertainment tracking (TV shows, movi
 - **Slash command**: `/weather` for current conditions + forecast
 - **Scheduled DMs**: optional scheduled weather notifications (configured via `settings`)
 
+### Power Outages (Katowice)
+- **On-demand check**: `/power check [street]` for active and upcoming planned/unplanned outages in Katowice (powered by TAURON Dystrybucja, no API key required)
+- **DM alerts**: `/power subscribe [street] [lead_minutes]` to get notified when matching outages appear, change, or are about to start (default 60-minute pre-start reminder for planned outages)
+- **Manage subscriptions**: `/power list` and `/power unsubscribe [street|all]`
+
 ### Reminders & Productivity
 - **Reminders**: one-off + repeating reminders (timezone-aware)
 - **To-dos**: add/list/complete items with stats + graphs
