@@ -143,7 +143,11 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
     def _subscription_label(sub: Dict[str, Any]) -> str:
         if sub.get("street_key") == tauron_outages_client.ALL_STREETS_KEY:
             return ALL_KATOWICE_LABEL
-        return str(sub.get("street_query") or "").strip() or ALL_KATOWICE_LABEL
+        street_q = str(sub.get("street_query") or "").strip()
+        if not street_q:
+            return ALL_KATOWICE_LABEL
+        hn = str(sub.get("house_number") or "").strip()
+        return f"{street_q} {hn}" if hn else street_q
 
     def _build_alert_embed(
         self,
@@ -247,7 +251,11 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
                 matched_subs = [
                     sub
                     for sub in subs
-                    if tauron_outages_client.matches_street(outage.get("message", ""), sub.get("street_key", ""))
+                    if tauron_outages_client.matches_street(
+                        outage.get("message", ""),
+                        sub.get("street_key", ""),
+                        sub.get("house_number", ""),
+                    )
                 ]
                 if not matched_subs:
                     continue
@@ -401,18 +409,53 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
         await self._send_ctx(
             ctx,
             "**Katowice Power Outage Commands (TAURON Dystrybucja):**\n"
-            "`/power check [street]` — check current and upcoming outages\n"
-            "`/power subscribe [street] [lead_minutes]` — subscribe to DM alerts (leave street empty for all Katowice)\n"
+            "`/power check [street] [house_number]` — check current and upcoming outages\n"
+            "`/power subscribe [street] [house_number] [lead_minutes]` — subscribe to DM alerts (leave street empty for all Katowice)\n"
             "`/power unsubscribe [street]` — remove a subscription (or `all`)\n"
-            "`/power list` — view your active alert subscriptions",
+            "`/power list` — view your active alert subscriptions\n"
+            "*Prefix tip: quote multi-word streets, e.g. `!power check \"Armii Krajowej 229a\"`.*",
             ephemeral=True,
         )
 
     @power.command(name="check", description="Check current and upcoming power outages in Katowice.")
-    @app_commands.describe(street="Optional Katowice street name (leave empty for all Katowice).")
+    @app_commands.describe(
+        street="Optional Katowice street name (leave empty for all Katowice).",
+        house_number="Optional house number, e.g. 229a (can also be included in street).",
+    )
     @app_commands.autocomplete(street=_katowice_street_autocomplete)
-    async def power_check(self, ctx: commands.Context, *, street: Optional[str] = None):
+    async def power_check(
+        self,
+        ctx: commands.Context,
+        street: Optional[str] = None,
+        house_number: Optional[str] = None,
+    ):
         """Fetch and display active/upcoming power outages in Katowice."""
+        split_street, split_hn = tauron_outages_client.split_street_and_house_number(street, house_number)
+        norm_hn = tauron_outages_client.normalize_house_number(split_hn)
+        if norm_hn is None:
+            await self._send_ctx(
+                ctx,
+                "❌ Invalid house number format. Use a number like `229` or `229a`.",
+                ephemeral=True,
+            )
+            return
+
+        street_key = tauron_outages_client.normalize_street_key(split_street)
+        if not street_key:
+            await self._send_ctx(
+                ctx,
+                "❌ Please provide a street name (not only a prefix like `ul.`).",
+                ephemeral=True,
+            )
+            return
+        if street_key == tauron_outages_client.ALL_STREETS_KEY and norm_hn:
+            await self._send_ctx(
+                ctx,
+                "❌ Please specify a street name when filtering by house number.",
+                ephemeral=True,
+            )
+            return
+
         await self._defer_ctx(ctx, ephemeral=False)
 
         now_utc = utc_now()
@@ -427,7 +470,6 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             )
             return
 
-        street_key = tauron_outages_client.normalize_street_key(street)
         if street_key == tauron_outages_client.ALL_STREETS_KEY:
             filtered = outages
             scope_label = ALL_KATOWICE_LABEL
@@ -435,9 +477,10 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             filtered = [
                 outage
                 for outage in outages
-                if tauron_outages_client.matches_street(outage.get("message", ""), street_key)
+                if tauron_outages_client.matches_street(outage.get("message", ""), street_key, norm_hn)
             ]
-            scope_label = (street or "").strip()
+            street_display = (split_street or "").strip()
+            scope_label = f"{street_display} {norm_hn}".strip() if norm_hn else street_display
             if len(scope_label) > 120:
                 scope_label = scope_label[:117] + "..."
 
@@ -493,6 +536,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
     @power.command(name="subscribe", description="Subscribe to DM alerts for Katowice power outages.")
     @app_commands.describe(
         street="Katowice street name (leave empty for all Katowice).",
+        house_number="Optional house number, e.g. 229a (can also be included in street).",
         lead_minutes="Minutes before a planned outage to send a reminder (default: 60, 0 to disable).",
     )
     @app_commands.autocomplete(street=_katowice_street_autocomplete)
@@ -500,6 +544,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
         self,
         ctx: commands.Context,
         street: Optional[str] = None,
+        house_number: Optional[str] = None,
         lead_minutes: int = 60,
     ):
         """Subscribe the user to DM alerts for Katowice power outages."""
@@ -515,7 +560,25 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             )
             return
 
-        street_key = tauron_outages_client.normalize_street_key(street)
+        split_street, split_hn = tauron_outages_client.split_street_and_house_number(street, house_number)
+        norm_hn = tauron_outages_client.normalize_house_number(split_hn)
+        if norm_hn is None:
+            await self._send_ctx(
+                ctx,
+                "❌ Invalid house number format. Use a number like `229` or `229a`.",
+                ephemeral=True,
+            )
+            return
+
+        street_key = tauron_outages_client.normalize_street_key(split_street)
+        if street_key == tauron_outages_client.ALL_STREETS_KEY and norm_hn:
+            await self._send_ctx(
+                ctx,
+                "❌ Please specify a street name when filtering by house number.",
+                ephemeral=True,
+            )
+            return
+
         if street_key != tauron_outages_client.ALL_STREETS_KEY and len(street_key) < 2:
             await self._send_ctx(
                 ctx,
@@ -527,8 +590,9 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
         street_query = (
             ALL_KATOWICE_LABEL
             if street_key == tauron_outages_client.ALL_STREETS_KEY
-            else (street or "").strip()
+            else (split_street or "").strip()
         )
+        scope_display = f"{street_query} {norm_hn}".strip() if norm_hn else street_query
 
         await self._defer_ctx(ctx, ephemeral=True)
 
@@ -540,6 +604,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             street_key,
             lead_minutes,
             DEFAULT_CITY,
+            norm_hn,
         )
         if not saved:
             await self._send_ctx(ctx, "❌ Failed to save your subscription. Please try again.", ephemeral=True)
@@ -559,7 +624,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
         embed = discord.Embed(
             title="✅ Power Outage Alerts Enabled — Katowice",
             description=(
-                f"**Scope:** {street_query}\n"
+                f"**Scope:** {scope_display}\n"
                 f"**Pre-start reminder:** {reminder_desc}\n"
                 f"**Delivery:** Direct Message (DM)"
             )[:4096],
@@ -571,7 +636,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             matching = [
                 outage
                 for outage in outages
-                if tauron_outages_client.matches_street(outage.get("message", ""), street_key)
+                if tauron_outages_client.matches_street(outage.get("message", ""), street_key, norm_hn)
             ]
             for outage in matching:
                 outage_id = outage["outage_id"]
@@ -666,6 +731,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
             )
             if len(subs) == 1 and subs[0].get("street_key") == tauron_outages_client.ALL_STREETS_KEY:
                 street_key = tauron_outages_client.ALL_STREETS_KEY
+                norm_hn = ""
                 label = ALL_KATOWICE_LABEL
             else:
                 await self._send_ctx(
@@ -674,12 +740,44 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
                     ephemeral=True,
                 )
                 return
+        elif tauron_outages_client.normalize_street_key(raw) == tauron_outages_client.ALL_STREETS_KEY:
+            street_key = tauron_outages_client.ALL_STREETS_KEY
+            norm_hn = ""
+            label = ALL_KATOWICE_LABEL
         else:
-            street_key = tauron_outages_client.normalize_street_key(raw)
-            label = ALL_KATOWICE_LABEL if street_key == tauron_outages_client.ALL_STREETS_KEY else raw
+            split_street, split_hn = tauron_outages_client.split_street_and_house_number(raw, None)
+            norm_hn = tauron_outages_client.normalize_house_number(split_hn) or ""
+            street_key = tauron_outages_client.normalize_street_key(split_street)
+            street_display = (split_street or "").strip()
+            label = f"{street_display} {norm_hn}".strip() if norm_hn else raw
+
+        removed = False
+        if street_key != tauron_outages_client.ALL_STREETS_KEY and not norm_hn:
+            user_subs = await self.bot.loop.run_in_executor(
+                None, self.db_manager.get_user_power_outage_subscriptions, ctx.author.id, DEFAULT_CITY
+            )
+            same_street = [s for s in user_subs if s.get("street_key") == street_key]
+            exact_plain = [s for s in same_street if not str(s.get("house_number") or "")]
+            if not exact_plain and len(same_street) > 1:
+                options = ", ".join(f"`{self._subscription_label(s)}`" for s in same_street)
+                await self._send_ctx(
+                    ctx,
+                    f"ℹ️ You have several subscriptions on this street: {options}. "
+                    "Please include the house number to choose one.",
+                    ephemeral=True,
+                )
+                return
+            if not exact_plain and len(same_street) == 1:
+                label = self._subscription_label(same_street[0])
+                norm_hn = str(same_street[0].get("house_number") or "")
 
         removed = await self.bot.loop.run_in_executor(
-            None, self.db_manager.remove_power_outage_subscription, ctx.author.id, street_key, DEFAULT_CITY
+            None,
+            self.db_manager.remove_power_outage_subscription,
+            ctx.author.id,
+            street_key,
+            DEFAULT_CITY,
+            norm_hn,
         )
         if removed:
             await self._send_ctx(ctx, f"✅ Unsubscribed from **{label}** power outage alerts.", ephemeral=True)
@@ -725,7 +823,7 @@ class PowerOutagesCog(commands.Cog, name="Power Outages"):
         if isinstance(error, commands.UserInputError):
             await self._send_ctx(
                 ctx,
-                "❌ Invalid arguments. For multi-word street names with prefix commands, wrap the street in quotes, e.g. `!power subscribe \"ul. Śląska\" 60` (or use `/power`).",
+                "❌ Invalid arguments. For multi-word street names with prefix commands, wrap the street in quotes, e.g. `!power subscribe \"ul. Armii Krajowej 229a\"` (or use `/power`).",
                 ephemeral=True,
             )
             return

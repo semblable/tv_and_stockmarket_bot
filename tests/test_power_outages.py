@@ -557,3 +557,340 @@ async def test_autocomplete_and_commands_check_unsubscribe_list_validation(db_ma
     with patch("api_clients.tauron_outages_client.get_katowice_outages", return_value=None):
         await cog.power_check.callback(cog, ctx, street=None)
     assert "Could not fetch outage data" in ctx.send.await_args.kwargs["content"]
+
+
+def test_normalize_and_split_house_number():
+    assert tauron_outages_client.normalize_house_number(None) == ""
+    assert tauron_outages_client.normalize_house_number("   ") == ""
+    assert tauron_outages_client.normalize_house_number("229a") == "229a"
+    assert tauron_outages_client.normalize_house_number("229 A") == "229a"
+    assert tauron_outages_client.normalize_house_number("nr 229A") == "229a"
+    assert tauron_outages_client.normalize_house_number("abc") is None
+    assert tauron_outages_client.normalize_house_number("12ab") is None
+
+    assert tauron_outages_client.split_street_and_house_number("Armii Krajowej 229a") == (
+        "Armii Krajowej",
+        "229a",
+    )
+    assert tauron_outages_client.split_street_and_house_number("ul. Armii Krajowej nr 229 A") == (
+        "ul. Armii Krajowej",
+        "229 A",
+    )
+    assert tauron_outages_client.split_street_and_house_number("ul. 3 Maja") == ("ul. 3 Maja", None)
+    assert tauron_outages_client.split_street_and_house_number("os. 1000-lecia") == (
+        "os. 1000-lecia",
+        None,
+    )
+    assert tauron_outages_client.split_street_and_house_number("ul. 73 Pułku Piechoty") == (
+        "ul. 73 Pułku Piechoty",
+        None,
+    )
+    assert tauron_outages_client.split_street_and_house_number("Armii Krajowej 10", "229a") == (
+        "Armii Krajowej 10",
+        "229a",
+    )
+
+
+def test_matches_street_with_house_number_parsing():
+    # Single + lettered + continuation letters
+    msg1 = "Katowice: Szczecińska nr 18, 18 A, B, C, garaże."
+    for hn in ("18", "18a", "18b", "18c"):
+        assert tauron_outages_client.matches_street(msg1, "szczecinska", hn) is True
+    for hn in ("18d", "19"):
+        assert tauron_outages_client.matches_street(msg1, "szczecinska", hn) is False
+
+    # Exact number without lettered variants -> matches plain and lettered
+    msg2 = "Katowice: Armii Krajowej nr 225, 229."
+    assert tauron_outages_client.matches_street(msg2, "armii krajowej", "229") is True
+    assert tauron_outages_client.matches_street(msg2, "armii krajowej", "229a") is True
+    assert tauron_outages_client.matches_street(msg2, "armii krajowej", "227") is False
+
+    # Ranges ('od X do Y' and 'X - Y')
+    msg3 = "Katowice: Morawa od 21 do 47 A i od 22 do 42, Jankego nr 42 - 55."
+    for hn in ("25", "25a", "47a"):
+        assert tauron_outages_client.matches_street(msg3, "morawa", hn) is True
+    for hn in ("19", "47b", "48"):
+        assert tauron_outages_client.matches_street(msg3, "morawa", hn) is False
+    assert tauron_outages_client.matches_street(msg3, "jankego", "50") is True
+    assert tauron_outages_client.matches_street(msg3, "jankego", "56") is False
+
+    # Lettered same-number range
+    msg4 = "Katowice: Armii Krajowej nr 229a-229c."
+    assert tauron_outages_client.matches_street(msg4, "armii krajowej", "229b") is True
+    assert tauron_outages_client.matches_street(msg4, "armii krajowej", "229d") is False
+
+    # Multi-street isolation
+    msg5 = "Katowice: Armii Krajowej nr 10, 12, Panewnicka nr 229a."
+    assert tauron_outages_client.matches_street(msg5, "armii krajowej", "229a") is False
+    assert tauron_outages_client.matches_street(msg5, "panewnicka", "229a") is True
+
+    # Safe fallback when no house numbers are listed for that street
+    msg6 = "Katowice: Armii Krajowej, Panewnicka nr 10."
+    assert tauron_outages_client.matches_street(msg6, "armii krajowej", "229a") is True
+    msg7 = "Katowice: Armii Krajowej garaże."
+    assert tauron_outages_client.matches_street(msg7, "armii krajowej", "229a") is True
+
+    # Conjunction 'i' is not mistaken for house suffix letter 'i'
+    msg8 = "Katowice: Armii Krajowej nr 18, 18 A i 20."
+    assert tauron_outages_client.matches_street(msg8, "armii krajowej", "18") is True
+    assert tauron_outages_client.matches_street(msg8, "armii krajowej", "18a") is True
+    assert tauron_outages_client.matches_street(msg8, "armii krajowej", "20") is True
+    assert tauron_outages_client.matches_street(msg8, "armii krajowej", "18i") is False
+
+
+def test_db_migration_and_multiple_house_numbers(tmp_path):
+    import sqlite3
+    from data_manager import DataManager
+
+    db_path = str(tmp_path / "legacy_power.db")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE power_outage_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            city TEXT NOT NULL DEFAULT 'Katowice',
+            street_query TEXT NOT NULL DEFAULT '',
+            street_key TEXT NOT NULL DEFAULT '*',
+            lead_minutes INTEGER NOT NULL DEFAULT 60,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, city, street_key)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO power_outage_subscriptions (user_id, city, street_query, street_key, lead_minutes)
+        VALUES ('111', 'Katowice', 'ul. Śląska', 'slaska', 45)
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with patch("data_manager.SQLITE_DB_PATH", db_path):
+        mgr = DataManager()
+        try:
+            subs = mgr.get_user_power_outage_subscriptions(111)
+            assert len(subs) == 1
+            assert subs[0]["street_key"] == "slaska"
+            assert subs[0]["house_number"] == ""
+            assert subs[0]["lead_minutes"] == 45
+
+            assert mgr.add_power_outage_subscription(
+                222, "Armii Krajowej", "armii krajowej", lead_minutes=60, house_number="229a"
+            )
+            assert mgr.add_power_outage_subscription(
+                222, "Armii Krajowej", "armii krajowej", lead_minutes=30, house_number="10"
+            )
+            subs2 = mgr.get_user_power_outage_subscriptions(222)
+            assert [(s["house_number"], s["lead_minutes"]) for s in subs2] == [("10", 30), ("229a", 60)]
+
+            assert mgr.remove_power_outage_subscription(222, "armii krajowej", house_number="229a") is True
+            subs2_after = mgr.get_user_power_outage_subscriptions(222)
+            assert [s["house_number"] for s in subs2_after] == ["10"]
+        finally:
+            mgr.close()
+
+
+async def test_cog_house_number_subscribe_check_poll_and_unsubscribe(db_manager, mock_bot):
+    uid = 808
+    cog = PowerOutagesCog(mock_bot, db_manager)
+    send_dm = mock_bot.get_user.return_value.send = AsyncMock()
+
+    def _ctx():
+        c = MagicMock()
+        c.author = SimpleNamespace(id=uid)
+        c.guild = None
+        c.interaction = None
+        c.send = AsyncMock()
+        return c
+
+    # Validation errors
+    ctx = _ctx()
+    await cog.power_subscribe.callback(cog, ctx, street="Armii Krajowej", house_number="abc")
+    assert "Invalid house number format" in ctx.send.await_args.kwargs["content"]
+
+    ctx = _ctx()
+    await cog.power_subscribe.callback(cog, ctx, street=None, house_number="229a")
+    assert "specify a street name" in ctx.send.await_args.kwargs["content"]
+
+    o_other = _build_outage(outage_id="ak-10", message="Katowice: Armii Krajowej nr 10, 12.")
+    o_match = _build_outage(outage_id="ak-229", message="Katowice: Armii Krajowej nr 229 A, 231.")
+
+    now_utc = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    ctx = _ctx()
+    with (
+        patch("cogs.power_outages.utc_now", return_value=now_utc),
+        patch("api_clients.tauron_outages_client.get_katowice_outages", return_value=[o_other, o_match]),
+    ):
+        await cog.power_subscribe.callback(cog, ctx, street="Armii Krajowej 229a", lead_minutes=60)
+
+    embed = ctx.send.await_args.kwargs["embed"]
+    assert "Armii Krajowej 229a" in embed.description
+    assert any("Currently Matching Outages (1)" in f.name for f in embed.fields)
+
+    subs = db_manager.get_user_power_outage_subscriptions(uid)
+    assert len(subs) == 1
+    assert subs[0]["street_key"] == "armii krajowej"
+    assert subs[0]["house_number"] == "229a"
+    # Only the matching outage was seeded
+    assert db_manager.get_power_outage_notification_state(uid, "ak-229") is not None
+    assert db_manager.get_power_outage_notification_state(uid, "ak-10") is None
+
+    # /power check with house number
+    ctx = _ctx()
+    with (
+        patch("cogs.power_outages.utc_now", return_value=now_utc),
+        patch("api_clients.tauron_outages_client.get_katowice_outages", return_value=[o_other, o_match]),
+    ):
+        await cog.power_check.callback(cog, ctx, street="Armii Krajowej", house_number="229a")
+    check_embed = ctx.send.await_args.kwargs["embed"]
+    assert "Armii Krajowej 229a (1)" in check_embed.title
+
+    # Poll sends DM only for newly discovered matching outage (ak-229b), NOT ak-10
+    o_new_match = _build_outage(outage_id="ak-229-new", message="Katowice: Armii Krajowej od 220 do 235.")
+    with (
+        patch("cogs.power_outages.utc_now", return_value=now_utc),
+        patch("api_clients.tauron_outages_client.get_katowice_outages", return_value=[o_other, o_match, o_new_match]),
+    ):
+        await cog.check_power_outages()
+    assert send_dm.await_count == 1
+    dm_embed = send_dm.await_args.kwargs["embed"]
+    matched_field = next(f for f in dm_embed.fields if f.name == "Matched filter")
+    assert matched_field.value == "Armii Krajowej 229a"
+
+    # Unsubscribe via autocomplete label removes only that house number
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="10")
+    interaction = SimpleNamespace(user=SimpleNamespace(id=uid))
+    choices = await cog._subscribed_street_autocomplete(interaction, "229")
+    assert [(c.name, c.value) for c in choices] == [("Armii Krajowej 229a", "Armii Krajowej 229a")]
+
+    ctx = _ctx()
+    await cog.power_unsubscribe.callback(cog, ctx, street="Armii Krajowej 229a")
+    assert "Armii Krajowej 229a" in ctx.send.await_args.kwargs["content"]
+    assert [s["house_number"] for s in db_manager.get_user_power_outage_subscriptions(uid)] == ["10"]
+
+
+def test_house_number_parser_reviewer_edge_cases():
+    m = tauron_outages_client.matches_street
+    assert tauron_outages_client.normalize_house_number("05") == "5"
+    assert tauron_outages_client.normalize_street_key("ul.") == ""
+
+    # Numbered next street must not leak its digit into the previous street
+    assert m("Katowice: Armii Krajowej, 3 Maja nr 20.", "armii krajowej", "229a") is True
+    assert m("Katowice: Armii Krajowej nr 10, 3 Maja nr 20.", "armii krajowej", "3") is False
+    assert m("Katowice: Armii Krajowej nr 10, 3 Maja nr 20.", "3 maja", "20") is True
+
+    # Missing comma after a range must not stretch the range
+    assert m("Katowice: Morawa nr 10-20 30.", "morawa", "25") is False
+    assert m("Katowice: Morawa nr 10-20 30.", "morawa", "30") is True
+
+    # Letter continuations and letter-only range ends
+    assert m("Katowice: Szczecińska nr 18 A, B i C.", "szczecinska", "18c") is True
+    assert m("Katowice: Szczecińska nr 18a-c.", "szczecinska", "18b") is True
+    assert m("Katowice: Szczecińska nr 18a-c.", "szczecinska", "18d") is False
+
+    # One-sided lettered range on the same number
+    assert m("Katowice: Armii Krajowej nr 229-229c.", "armii krajowej", "229b") is True
+    assert m("Katowice: Armii Krajowej nr 229-229c.", "armii krajowej", "229d") is False
+
+    # Slash numbers: the part after '/' is not a separate house number
+    assert m("Katowice: Śląska nr 10/2.", "slaska", "10") is True
+    assert m("Katowice: Śląska nr 10/2.", "slaska", "2") is False
+
+    # Reversed range is normalized; whitespace house number means 'no filter'
+    assert m("Katowice: Morawa nr 47-21.", "morawa", "30") is True
+    assert m("Katowice: Śląska nr 3.", "slaska", "   ") is True
+
+
+def test_migration_is_idempotent_and_keeps_index(tmp_path):
+    import sqlite3
+    from data_manager import DataManager
+
+    db_path = str(tmp_path / "idem.db")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE power_outage_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            city TEXT NOT NULL DEFAULT 'Katowice',
+            street_query TEXT NOT NULL DEFAULT '',
+            street_key TEXT NOT NULL DEFAULT '*',
+            lead_minutes INTEGER NOT NULL DEFAULT 60,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, city, street_key)
+        )
+        """
+    )
+    # Leftover table from an aborted earlier migration must not break the next one
+    conn.execute("CREATE TABLE power_outage_subscriptions_new (id INTEGER)")
+    conn.execute(
+        "INSERT INTO power_outage_subscriptions (user_id, street_query, street_key) VALUES ('1', 'Morawa', 'morawa')"
+    )
+    conn.commit()
+    conn.close()
+
+    for _ in range(2):  # second open = already migrated
+        with patch("data_manager.SQLITE_DB_PATH", db_path):
+            mgr = DataManager()
+            try:
+                subs = mgr.get_user_power_outage_subscriptions(1)
+                assert [(s["street_key"], s["house_number"]) for s in subs] == [("morawa", "")]
+                idx = mgr._execute_query(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_power_outage_subs_user'",
+                    fetch_one=True,
+                )
+                assert idx is not None
+            finally:
+                mgr.close()
+
+
+def test_remove_subscription_fallback_single_and_ambiguous(db_manager):
+    uid = 909
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="229a")
+    # Single numbered subscription: plain removal falls back to it
+    assert db_manager.remove_power_outage_subscription(uid, "armii krajowej") is True
+    assert db_manager.get_user_power_outage_subscriptions(uid) == []
+
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="229a")
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="10")
+    # Ambiguous: refuses to guess
+    assert db_manager.remove_power_outage_subscription(uid, "armii krajowej") is False
+    assert len(db_manager.get_user_power_outage_subscriptions(uid)) == 2
+
+
+async def test_unsubscribe_reports_ambiguity_and_actual_removed_label(db_manager, mock_bot):
+    uid = 910
+    cog = PowerOutagesCog(mock_bot, db_manager)
+
+    def _ctx():
+        c = MagicMock()
+        c.author = SimpleNamespace(id=uid)
+        c.guild = None
+        c.interaction = None
+        c.send = AsyncMock()
+        return c
+
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="229a")
+    db_manager.add_power_outage_subscription(uid, "Armii Krajowej", "armii krajowej", house_number="10")
+
+    ctx = _ctx()
+    await cog.power_unsubscribe.callback(cog, ctx, street="Armii Krajowej")
+    msg = ctx.send.await_args.kwargs["content"]
+    assert "several subscriptions" in msg and "229a" in msg and "10" in msg
+    assert len(db_manager.get_user_power_outage_subscriptions(uid)) == 2
+
+    db_manager.remove_power_outage_subscription(uid, "armii krajowej", house_number="10")
+    ctx = _ctx()
+    await cog.power_unsubscribe.callback(cog, ctx, street="Armii Krajowej")
+    assert "Armii Krajowej 229a" in ctx.send.await_args.kwargs["content"]
+    assert db_manager.get_user_power_outage_subscriptions(uid) == []
+
+    # A bare street-type prefix is rejected
+    ctx = _ctx()
+    await cog.power_subscribe.callback(cog, ctx, street="ul.", house_number="229a")
+    assert "at least 2 characters" in ctx.send.await_args.kwargs["content"]
+    ctx = _ctx()
+    await cog.power_check.callback(cog, ctx, street="ul.")
+    assert "street name" in ctx.send.await_args.kwargs["content"]

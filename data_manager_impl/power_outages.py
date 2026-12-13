@@ -9,13 +9,15 @@ class PowerOutagesMixin:
         street_key: str,
         lead_minutes: int = 60,
         city: str = "Katowice",
+        house_number: str = "",
     ) -> bool:
-        """Add or update a user's power outage subscription for a street (or '*' for whole city)."""
+        """Add or update a user's power outage subscription for a street (+ optional house number) or '*'."""
         user_id_str = str(user_id)
+        hn_str = str(house_number or "")
         query = """
-        INSERT INTO power_outage_subscriptions (user_id, city, street_query, street_key, lead_minutes)
-        VALUES (:user_id, :city, :street_query, :street_key, :lead_minutes)
-        ON CONFLICT(user_id, city, street_key) DO UPDATE SET
+        INSERT INTO power_outage_subscriptions (user_id, city, street_query, street_key, house_number, lead_minutes)
+        VALUES (:user_id, :city, :street_query, :street_key, :house_number, :lead_minutes)
+        ON CONFLICT(user_id, city, street_key, house_number) DO UPDATE SET
             street_query = :street_query,
             lead_minutes = :lead_minutes
         """
@@ -24,6 +26,7 @@ class PowerOutagesMixin:
             "city": city,
             "street_query": street_query,
             "street_key": street_key,
+            "house_number": hn_str,
             "lead_minutes": int(lead_minutes),
         }
         return bool(self._execute_query(query, params, commit=True))
@@ -33,17 +36,32 @@ class PowerOutagesMixin:
         user_id: int,
         street_key: str,
         city: str = "Katowice",
+        house_number: str = "",
     ) -> bool:
         """Remove a specific power outage subscription. Returns True if a subscription existed and was removed."""
         user_id_str = str(user_id)
+        hn_str = str(house_number or "")
         exists = self._execute_query(
             """
             SELECT id FROM power_outage_subscriptions
-            WHERE user_id = :user_id AND city = :city AND street_key = :street_key
+            WHERE user_id = :user_id AND city = :city AND street_key = :street_key AND house_number = :house_number
             """,
-            {"user_id": user_id_str, "city": city, "street_key": street_key},
+            {"user_id": user_id_str, "city": city, "street_key": street_key, "house_number": hn_str},
             fetch_one=True,
         )
+        if not exists and hn_str == "" and street_key != "*":
+            matches = self._execute_query(
+                """
+                SELECT id, house_number FROM power_outage_subscriptions
+                WHERE user_id = :user_id AND city = :city AND street_key = :street_key
+                """,
+                {"user_id": user_id_str, "city": city, "street_key": street_key},
+                fetch_all=True,
+            )
+            if isinstance(matches, list) and len(matches) == 1:
+                hn_str = str(matches[0].get("house_number") or "")
+                exists = matches[0]
+
         if not exists:
             return False
 
@@ -51,9 +69,9 @@ class PowerOutagesMixin:
             self._execute_query(
                 """
                 DELETE FROM power_outage_subscriptions
-                WHERE user_id = :user_id AND city = :city AND street_key = :street_key
+                WHERE user_id = :user_id AND city = :city AND street_key = :street_key AND house_number = :house_number
                 """,
-                {"user_id": user_id_str, "city": city, "street_key": street_key},
+                {"user_id": user_id_str, "city": city, "street_key": street_key, "house_number": hn_str},
                 commit=True,
             )
         )
@@ -116,10 +134,10 @@ class PowerOutagesMixin:
         """List all power outage subscriptions for a user."""
         user_id_str = str(user_id)
         query = """
-        SELECT id, user_id, city, street_query, street_key, lead_minutes, created_at
+        SELECT id, user_id, city, street_query, street_key, house_number, lead_minutes, created_at
         FROM power_outage_subscriptions
         WHERE user_id = :user_id AND city = :city
-        ORDER BY (street_key = '*') DESC, street_query ASC
+        ORDER BY (street_key = '*') DESC, street_query ASC, house_number ASC
         """
         rows = self._execute_query(query, {"user_id": user_id_str, "city": city}, fetch_all=True)
         return rows if isinstance(rows, list) else []
@@ -130,7 +148,7 @@ class PowerOutagesMixin:
     ) -> List[Dict[str, Any]]:
         """List all power outage subscriptions across all users for a city."""
         query = """
-        SELECT id, user_id, city, street_query, street_key, lead_minutes, created_at
+        SELECT id, user_id, city, street_query, street_key, house_number, lead_minutes, created_at
         FROM power_outage_subscriptions
         WHERE city = :city
         ORDER BY user_id ASC, id ASC

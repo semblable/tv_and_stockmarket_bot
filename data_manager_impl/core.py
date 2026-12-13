@@ -719,6 +719,54 @@ class DataManagerCore:
             logger.warning(f"Could not create mood_entries indexes: {e}")
 
         # --- Power Outage Alerts (TAURON Dystrybucja / Katowice) ---
+        pos_exists = self._execute_query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='power_outage_subscriptions';",
+            fetch_one=True,
+        )
+        if pos_exists:
+            pos_cols = self._execute_query("PRAGMA table_info(power_outage_subscriptions);", fetch_all=True) or []
+            pos_col_names = [c["name"] for c in pos_cols if isinstance(c, dict) and "name" in c]
+            if pos_col_names and "house_number" not in pos_col_names:
+                logger.info("Migrating 'power_outage_subscriptions' to add 'house_number' column.")
+                with self._lock:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute("BEGIN IMMEDIATE")
+                        cur.execute("DROP TABLE IF EXISTS power_outage_subscriptions_new;")
+                        cur.execute(
+                            """
+                            CREATE TABLE power_outage_subscriptions_new (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                user_id TEXT NOT NULL,
+                                city TEXT NOT NULL DEFAULT 'Katowice',
+                                street_query TEXT NOT NULL DEFAULT '',
+                                street_key TEXT NOT NULL DEFAULT '*',
+                                house_number TEXT NOT NULL DEFAULT '',
+                                lead_minutes INTEGER NOT NULL DEFAULT 60,
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                UNIQUE(user_id, city, street_key, house_number)
+                            )
+                            """
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO power_outage_subscriptions_new (
+                                id, user_id, city, street_query, street_key, house_number, lead_minutes, created_at
+                            )
+                            SELECT id, user_id, city, street_query, street_key, '', lead_minutes, created_at
+                            FROM power_outage_subscriptions
+                            """
+                        )
+                        cur.execute("DROP TABLE power_outage_subscriptions;")
+                        cur.execute("ALTER TABLE power_outage_subscriptions_new RENAME TO power_outage_subscriptions;")
+                        conn.commit()
+                    except sqlite3.Error as me:
+                        conn.rollback()
+                        logger.error(f"Failed migrating power_outage_subscriptions: {me}")
+                        raise RuntimeError(f"Failed migrating power_outage_subscriptions: {me}") from me
+                    finally:
+                        cur.close()
+
         create_power_outage_subs_sql = """
         CREATE TABLE IF NOT EXISTS power_outage_subscriptions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -726,9 +774,10 @@ class DataManagerCore:
             city TEXT NOT NULL DEFAULT 'Katowice',
             street_query TEXT NOT NULL DEFAULT '',
             street_key TEXT NOT NULL DEFAULT '*',
+            house_number TEXT NOT NULL DEFAULT '',
             lead_minutes INTEGER NOT NULL DEFAULT 60,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(user_id, city, street_key)
+            UNIQUE(user_id, city, street_key, house_number)
         )
         """
         create_table_if_not_exists("power_outage_subscriptions", create_power_outage_subs_sql)
