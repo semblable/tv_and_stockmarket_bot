@@ -151,8 +151,12 @@ def ttl_cache(seconds: float, maxsize: int = 256):
 
             return result
 
-        wrapper.cache_clear = cache.clear  # type: ignore[attr-defined]
-        _cache_clearers.append(cache.clear)
+        def _clear_cache() -> None:
+            with lock:
+                cache.clear()
+
+        wrapper.cache_clear = _clear_cache  # type: ignore[attr-defined]
+        _cache_clearers.append(_clear_cache)
         return wrapper
 
     return decorator

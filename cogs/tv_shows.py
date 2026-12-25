@@ -182,7 +182,7 @@ class TVShows(commands.Cog):
     def _get_episode_release_dt_utc(cls, ep: dict) -> typing.Optional[datetime]:
         if not ep or not isinstance(ep, dict):
             return None
-        if "airtime" in ep and not str(ep.get("airtime") or "").strip():
+        if "airtime" in ep and not str(ep.get("airtime") or "").strip() and ep.get("airstamp"):
             streaming_dt = cls._streaming_release_dt_utc(ep.get("airdate"))
             if streaming_dt:
                 return streaming_dt
@@ -887,27 +887,38 @@ class TVShows(commands.Cog):
                         tvmaze_details = await self.bot.loop.run_in_executor(
                             None, tvmaze_client.get_show_details, tvmaze_id, ['nextepisode', 'previousepisode']
                         )
-                        if tvmaze_details:
+                        if tvmaze_details and isinstance(tvmaze_details.get('_embedded'), dict):
+                            embedded = tvmaze_details['_embedded']
+                            show_name_display = tvmaze_details.get('name', show_name_stored)
+                            parsed_episodes: list[dict] = []
+                            seen_ep_keys: set[tuple] = set()
+                            for ep in (embedded.get('previousepisode'), embedded.get('nextepisode')):
+                                if not ep:
+                                    continue
+                                air_date_str = ep.get('airdate')
+                                if not air_date_str:
+                                    continue
+                                try:
+                                    ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
+                                except ValueError:
+                                    continue
+                                if not (today <= ep_air_date < schedule_end_date):
+                                    continue
+                                ep_key = (ep.get('id'), ep.get('season'), ep.get('number'), air_date_str)
+                                if ep_key in seen_ep_keys:
+                                    continue
+                                seen_ep_keys.add(ep_key)
+                                parsed_episodes.append({
+                                    'show_name': show_name_display,
+                                    'season_number': ep.get('season'),
+                                    'episode_number': ep.get('number'),
+                                    'episode_name': ep.get('name') or 'TBA',
+                                    'air_date_obj': ep_air_date
+                                })
+                            found_episodes.extend(parsed_episodes)
                             tvmaze_resolved = True
-                            embedded = tvmaze_details.get('_embedded', {})
-                            next_ep = embedded.get('nextepisode')
-
-                            if next_ep:
-                                air_date_str = next_ep.get('airdate')
-                                if air_date_str:
-                                    try:
-                                        ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
-                                        if today <= ep_air_date < schedule_end_date:
-                                            found_episodes.append({
-                                                'show_name': tvmaze_details.get('name', show_name_stored),
-                                                'season_number': next_ep.get('season', 0),
-                                                'episode_number': next_ep.get('number', 0),
-                                                'episode_name': next_ep.get('name', 'TBA'),
-                                                'air_date_obj': ep_air_date
-                                            })
-                                    except ValueError:
-                                        pass
                     except Exception as e:
+                        found_episodes.clear()
                         logger.error(f"TVMaze schedule fetch failed for {show_id}: {e}")
 
                 if tvmaze_resolved:
@@ -929,9 +940,9 @@ class TVShows(commands.Cog):
                                 if today <= ep_air_date < schedule_end_date:
                                     episode_info = {
                                         'show_name': show_details_tmdb.get('name', show_name_stored),
-                                        'season_number': next_ep.get('season_number', 0),
-                                        'episode_number': next_ep.get('episode_number', 0),
-                                        'episode_name': next_ep.get('name', 'TBA'),
+                                        'season_number': next_ep.get('season_number'),
+                                        'episode_number': next_ep.get('episode_number'),
+                                        'episode_name': next_ep.get('name') or 'TBA',
                                         'air_date_obj': ep_air_date
                                     }
                                     found_episodes.append(episode_info)
@@ -984,7 +995,7 @@ class TVShows(commands.Cog):
 
             episodes_text_list = []
             for ep_info in episodes_on_this_date:
-                episode_display = f"**{ep_info['show_name']}** - S{ep_info['season_number']:02d}E{ep_info['episode_number']:02d} \"{ep_info['episode_name']}\""
+                episode_display = f"**{ep_info['show_name']}** - {self._format_episode_label(ep_info)} \"{ep_info['episode_name']}\""
                 episodes_text_list.append(episode_display)
 
             field_value = "\n".join(episodes_text_list)
@@ -1036,7 +1047,7 @@ class TVShows(commands.Cog):
                     try:
                         all_eps = await self.bot.loop.run_in_executor(None, tvmaze_client.get_show_episodes, tvmaze_id)
                         if isinstance(all_eps, list) and len(all_eps) > 0:
-                            tvmaze_resolved = True
+                            parsed_episodes: list[dict] = []
                             for ep in all_eps:
                                 airdate_str = ep.get('airdate')
                                 if not airdate_str:
@@ -1044,7 +1055,7 @@ class TVShows(commands.Cog):
                                 try:
                                     ep_date = datetime.strptime(airdate_str, "%Y-%m-%d").date()
                                     if month_start <= ep_date <= month_end:
-                                        show_episodes.append({
+                                        parsed_episodes.append({
                                             'show_name': show_name,
                                             'show_id': show_id,
                                             'season_number': ep.get('season', 0),
@@ -1053,12 +1064,15 @@ class TVShows(commands.Cog):
                                             'air_date': airdate_str,
                                             'air_date_obj': ep_date,
                                             'air_datetime_utc': ep.get('airstamp'),
-                                            'rating': ep.get('rating', {}).get('average'),
+                                            'rating': (ep.get('rating') or {}).get('average'),
                                             'source': 'TVMaze'
                                         })
                                 except ValueError:
                                     pass
+                            show_episodes.extend(parsed_episodes)
+                            tvmaze_resolved = True
                     except Exception as e:
+                        show_episodes.clear()
                         logger.debug(f"TVMaze monthly fetch error for show {show_id}: {e}")
 
                 # 2. TMDB fallback only if TVMaze ID is missing or TVMaze returned no data/errored
@@ -1363,7 +1377,7 @@ class TVShows(commands.Cog):
                             used_source = "TVMaze"
                             actual_show_name_display = tvmaze_details.get('name', show_name_stored)
                             
-                            embedded = tvmaze_details.get('_embedded', {})
+                            embedded = tvmaze_details.get('_embedded') or {}
                             check_full_list = False
                             
                             # Check if we should fetch the full episode list
@@ -1475,7 +1489,7 @@ class TVShows(commands.Cog):
                                                     'episode_number': ep.get('number', 0),
                                                     'air_date': air_date_str,
                                                     'air_datetime_utc': air_datetime_utc,
-                                                    'vote_average': ep.get('rating', {}).get('average'),
+                                                    'vote_average': (ep.get('rating') or {}).get('average'),
                                                     'source': 'TVMaze'
                                                 }
                                                 episodes_to_notify.append(normalized_ep)
@@ -1642,15 +1656,17 @@ class TVShows(commands.Cog):
                     # Update last notified episode detail (mostly for display in pagination)
                     # We should prefer to store TMDB-compatible structure if possible, or just generic.
                     # The paginator uses this to display "Last Notified: ...".
-                    def _last_notified_sort_key(ep: dict) -> str:
+                    def _last_notified_sort_key(ep: dict) -> tuple[str, int, int]:
+                        ts = "1900-01-01"
                         if isinstance(ep, dict):
                             dt = ep.get("air_datetime_utc")
                             if isinstance(dt, str) and dt:
-                                return dt
-                            d = ep.get("air_date")
-                            if isinstance(d, str) and d:
-                                return d
-                        return "1900-01-01"
+                                ts = dt
+                            else:
+                                d = ep.get("air_date")
+                                if isinstance(d, str) and d:
+                                    ts = d
+                        return (ts, *self._episode_numbers(ep))
 
                     most_recent_episode = max(episodes_to_notify, key=_last_notified_sort_key)
                     sub['last_notified_episode_details'] = most_recent_episode

@@ -73,6 +73,69 @@ def test_tvmaze_get_show_episodes_caches_and_retries_429(mock_get, mock_sleep):
     assert mock_get.call_count == 2
     mock_sleep.assert_called_once()
 
+
+@patch('api_clients.tvmaze_client.requests.get')
+def test_tvmaze_get_show_details_deduplicates_and_strips_embed(mock_get):
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"id": 5, "name": "Dedup Show"}
+    mock_get.return_value = mock_response
+
+    tvmaze_client.get_show_details(5, ['nextepisode', 'nextepisode', ''])
+    tvmaze_client.get_show_details(5, 'nextepisode')
+
+    assert mock_get.call_count == 1
+    assert mock_get.call_args.kwargs["params"] == {"embed": "nextepisode"}
+
+
+@patch('api_clients.tvmaze_client.time.sleep')
+@patch('api_clients.tvmaze_client.requests.get')
+def test_tvmaze_429_exhausted_and_http_date_retry_after(mock_get, mock_sleep):
+    rate_limited = MagicMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}
+    rate_limited.raise_for_status.side_effect = tvmaze_client.requests.exceptions.HTTPError("429 Too Many Requests")
+    mock_get.return_value = rate_limited
+
+    with pytest.raises(tvmaze_client.TVMazeConnectionError):
+        tvmaze_client.get_show_episodes(99)
+
+    assert mock_get.call_count == 4
+    assert mock_sleep.call_count == 3
+    assert rate_limited.close.call_count == 3
+    # Backoff should be >= 1.5s on attempt 0 and grow with jitter.
+    assert mock_sleep.call_args_list[0].args[0] >= 1.5
+
+
+@patch('api_clients.tvmaze_client.requests.Session.get')
+def test_tvmaze_uses_session_pooling_and_caches(mock_session_get):
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"id": 7, "name": "Pooled Show"}
+    mock_session_get.return_value = mock_response
+
+    first = tvmaze_client.get_show_details(7, "nextepisode")
+    second = tvmaze_client.get_show_details(7, "nextepisode")
+
+    assert first == second == {"id": 7, "name": "Pooled Show"}
+    assert mock_session_get.call_count == 1
+
+
+@patch('api_clients.tmdb_client.requests.get')
+def test_tmdb_get_show_details_caches(mock_get):
+    from api_clients import tmdb_client
+
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"id": 42, "name": "Cached TMDB Show"}
+    mock_get.return_value = mock_response
+
+    first = tmdb_client.get_show_details(42)
+    second = tmdb_client.get_show_details(42)
+
+    assert first == second == {"id": 42, "name": "Cached TMDB Show"}
+    assert mock_get.call_count == 1
+
 # --- Yahoo Finance Tests ---
 
 @patch('api_clients.yahoo_finance_client.yf.Ticker')

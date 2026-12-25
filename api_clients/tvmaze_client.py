@@ -1,5 +1,7 @@
 import requests
 import logging
+import math
+import random
 import threading
 import time
 import urllib.parse
@@ -24,19 +26,25 @@ def _get_session() -> requests.Session:
 
 def _http_get(url: str, **kwargs) -> requests.Response:
     getter = requests.get if requests.get is not _ORIGINAL_REQUESTS_GET else _get_session().get
-    response = None
-    for attempt in range(3):
+    max_attempts = 4
+    for attempt in range(max_attempts):
         response = getter(url, **kwargs)
-        if response.status_code == 429 and attempt < 2:
-            retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+        if response.status_code != 429 or attempt == max_attempts - 1:
+            return response
+        retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+        if hasattr(response, "close"):
+            response.close()
+        delay: float | None = None
+        if retry_after is not None:
             try:
-                delay = min(float(retry_after), 5.0) if retry_after is not None else 1.0 * (attempt + 1)
+                parsed = float(retry_after)
+                if math.isfinite(parsed) and parsed >= 0:
+                    delay = min(parsed, 10.0)
             except (TypeError, ValueError):
-                delay = 1.0 * (attempt + 1)
-            time.sleep(max(0.1, delay))
-            continue
-        return response
-    return response
+                pass
+        if delay is None:
+            delay = min(10.0, (1.5 * (2 ** attempt)) + random.uniform(0.1, 0.6))
+        time.sleep(max(0.1, delay))
 
 class TVMazeError(Exception):
     """Base exception for TVMaze API errors."""
@@ -103,9 +111,10 @@ def get_show_details(tvmaze_id: int, embed: str | list[str] | tuple[str, ...] = 
     if not embed:
         embed_key: tuple[str, ...] = ()
     elif isinstance(embed, str):
-        embed_key = (embed,)
+        cleaned = embed.strip()
+        embed_key = (cleaned,) if cleaned else ()
     else:
-        embed_key = tuple(sorted(embed))
+        embed_key = tuple(sorted({e.strip() for e in embed if isinstance(e, str) and e.strip()}))
     return _get_show_details_cached(tvmaze_id, embed_key)
 
 get_show_details.cache_clear = _get_show_details_cached.cache_clear  # type: ignore[attr-defined]

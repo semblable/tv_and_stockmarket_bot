@@ -321,3 +321,102 @@ async def test_fetch_monthly_schedule_skips_tmdb_when_tvmaze_has_episodes_outsid
     assert len(episodes) == 1
     assert episodes[0]["show_name"] == "Failing TVMaze Show"
     assert episodes[0]["source"] == "TMDB"
+
+
+@pytest.mark.asyncio
+async def test_tv_schedule_null_guards_same_day_previous_and_unnumbered():
+    today_str = date.today().isoformat()
+
+    subs = [
+        {"show_tmdb_id": 1, "show_name": "Null Embedded Show", "show_tvmaze_id": 301},
+        {"show_tmdb_id": 2, "show_name": "Same Day Show", "show_tvmaze_id": 302},
+        {"show_tmdb_id": 3, "show_name": "Special Show", "show_tvmaze_id": 303},
+    ]
+
+    same_day_ep = {"id": 55, "airdate": today_str, "season": 2, "number": 4, "name": "Today Drop"}
+
+    def fake_tvmaze_details(tvmaze_id, embed):
+        if tvmaze_id == 301:
+            return {"name": "Null Embedded Show", "_embedded": None}
+        if tvmaze_id == 302:
+            # Same-day previousepisode duplicated in nextepisode should appear once under Today.
+            return {"name": "Same Day Show", "_embedded": {"previousepisode": same_day_ep, "nextepisode": same_day_ep}}
+        if tvmaze_id == 303:
+            return {
+                "name": "Special Show",
+                "_embedded": {"nextepisode": {"id": 77, "airdate": today_str, "season": 1, "number": None, "name": None}},
+            }
+        return None
+
+    tmdb_calls = []
+
+    def fake_tmdb_details(show_id):
+        tmdb_calls.append(show_id)
+        return {
+            "name": "Null Embedded Show",
+            "next_episode_to_air": {"air_date": today_str, "season_number": 1, "episode_number": 1, "name": "TMDB Rescue"},
+        }
+
+    mock_db = MagicMock()
+    mock_db.get_user_tv_subscriptions.return_value = subs
+
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop())
+    cog.db_manager = mock_db
+    cog.send_response = AsyncMock()
+    ctx = SimpleNamespace(author=SimpleNamespace(id=123), defer=AsyncMock())
+
+    with (
+        patch("cogs.tv_shows.tvmaze_client.get_show_details", side_effect=fake_tvmaze_details),
+        patch("cogs.tv_shows.tmdb_client.get_show_details", side_effect=fake_tmdb_details),
+    ):
+        await cog.tv_schedule.callback(cog, ctx, days=7)
+
+    # Verify _embedded: null fell back to TMDB without touching healthy TVMaze shows.
+    assert tmdb_calls == [1]
+    embed = cog.send_response.await_args.kwargs["embed"]
+    assert len(embed.fields) == 1
+    field_text = embed.fields[0].value
+    assert field_text.count("Same Day Show") == 1
+    assert "Null Embedded Show" in field_text
+    assert 'Special Show** - Unnumbered episode "TBA"' in field_text
+
+
+@pytest.mark.asyncio
+async def test_fetch_monthly_schedule_handles_null_rating_and_empty_list_fallback():
+    subs = [
+        {"show_tmdb_id": 1, "show_name": "Null Rating Show", "show_tvmaze_id": 401},
+        {"show_tmdb_id": 2, "show_name": "Empty TVMaze Show", "show_tvmaze_id": 402},
+    ]
+
+    def fake_tvmaze_episodes(tvmaze_id):
+        if tvmaze_id == 401:
+            return [{"id": 1, "name": "No Rating Yet", "season": 1, "number": 1, "airdate": "2026-08-10", "rating": None}]
+        return []
+
+    tmdb_calls = []
+
+    def fake_tmdb_details(show_id):
+        tmdb_calls.append(show_id)
+        return {
+            "name": "Empty TVMaze Show",
+            "next_episode_to_air": {"air_date": "2026-08-22", "season_number": 1, "episode_number": 2, "name": "TMDB Ep"},
+        }
+
+    mock_db = MagicMock()
+    mock_db.get_user_tv_subscriptions.return_value = subs
+
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop())
+    cog.db_manager = mock_db
+
+    with (
+        patch("cogs.tv_shows.tvmaze_client.get_show_episodes", side_effect=fake_tvmaze_episodes),
+        patch("cogs.tv_shows.tmdb_client.get_show_details", side_effect=fake_tmdb_details),
+    ):
+        episodes = await cog._fetch_monthly_schedule(123, 2026, 8)
+
+    assert tmdb_calls == [2]
+    assert {ep["show_name"] for ep in episodes} == {"Null Rating Show", "Empty TVMaze Show"}
+    null_rating_ep = next(ep for ep in episodes if ep["show_name"] == "Null Rating Show")
+    assert null_rating_ep["rating"] is None
