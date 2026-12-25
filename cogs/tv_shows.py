@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 ITEMS_PER_PAGE_DEFAULT = 5
 SCHEDULE_FETCH_CONCURRENCY = 6
+TMDB_FETCH_CONCURRENCY = 10
 
 class MyTVShowsPaginatorView(BasePaginatorView):
     def __init__(self, *, timeout=300, user_id: int, all_subs: list, bot_instance, items_per_page: int = ITEMS_PER_PAGE_DEFAULT):
@@ -869,7 +870,8 @@ class TVShows(commands.Cog):
         schedule_end_date = today + timedelta(days=days)
 
         upcoming_episodes_by_date = {}
-        sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
+        tvmaze_sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
+        tmdb_sem = asyncio.Semaphore(TMDB_FETCH_CONCURRENCY)
 
         async def _fetch_one(sub: dict) -> list[dict]:
             show_id = sub['show_tmdb_id']
@@ -878,11 +880,10 @@ class TVShows(commands.Cog):
             logger.debug(f"tv_schedule: Processing subscription user {user_id}, show_id: {show_id}, tvmaze_id: {tvmaze_id}, name: {show_name_stored}")
 
             found_episodes: list[dict] = []
-            tvmaze_resolved = False
 
-            async with sem:
-                # 1. Try TVMaze (shares the 10-min cache with check_new_episodes)
-                if tvmaze_id:
+            # 1. Try TVMaze (shares the 10-min cache with check_new_episodes)
+            if tvmaze_id:
+                async with tvmaze_sem:
                     try:
                         tvmaze_details = await self.bot.loop.run_in_executor(
                             None, tvmaze_client.get_show_details, tvmaze_id, ['nextepisode', 'previousepisode']
@@ -916,15 +917,16 @@ class TVShows(commands.Cog):
                                     'air_date_obj': ep_air_date
                                 })
                             found_episodes.extend(parsed_episodes)
-                            tvmaze_resolved = True
                     except Exception as e:
                         found_episodes.clear()
                         logger.error(f"TVMaze schedule fetch failed for {show_id}: {e}")
 
-                if tvmaze_resolved:
-                    return found_episodes
+            if found_episodes:
+                return found_episodes
 
-                # 2. Fallback to TMDB only if TVMaze ID is missing or TVMaze failed/returned None
+            # 2. Fallback to TMDB when TVMaze finds no episode in the requested window
+            # (covers missing IDs, errors, and shows where TMDB has an air date TVMaze lacks or differs on).
+            async with tmdb_sem:
                 try:
                     show_details_tmdb = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
                     logger.debug(f"tv_schedule: TMDB details for show_id {show_id} (user {user_id}): {show_details_tmdb}")
@@ -1031,7 +1033,8 @@ class TVShows(commands.Cog):
         month_start = date(year, month, 1)
         month_end = date(year, month, num_days)
 
-        sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
+        tvmaze_sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
+        tmdb_sem = asyncio.Semaphore(TMDB_FETCH_CONCURRENCY)
 
         async def _fetch_one(sub: dict) -> list[dict]:
             show_id = sub['show_tmdb_id']
@@ -1039,11 +1042,10 @@ class TVShows(commands.Cog):
             tvmaze_id = sub.get('show_tvmaze_id')
 
             show_episodes: list[dict] = []
-            tvmaze_resolved = False
 
-            async with sem:
-                # 1. TVMaze
-                if tvmaze_id:
+            # 1. TVMaze
+            if tvmaze_id:
+                async with tvmaze_sem:
                     try:
                         all_eps = await self.bot.loop.run_in_executor(None, tvmaze_client.get_show_episodes, tvmaze_id)
                         if isinstance(all_eps, list) and len(all_eps) > 0:
@@ -1070,13 +1072,13 @@ class TVShows(commands.Cog):
                                 except ValueError:
                                     pass
                             show_episodes.extend(parsed_episodes)
-                            tvmaze_resolved = True
                     except Exception as e:
                         show_episodes.clear()
                         logger.debug(f"TVMaze monthly fetch error for show {show_id}: {e}")
 
-                # 2. TMDB fallback only if TVMaze ID is missing or TVMaze returned no data/errored
-                if not tvmaze_resolved:
+            # 2. TMDB fallback when TVMaze finds no episodes in the target month
+            if not show_episodes:
+                async with tmdb_sem:
                     try:
                         details = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
                         if details:

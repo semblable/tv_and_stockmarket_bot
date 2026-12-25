@@ -216,7 +216,7 @@ async def test_monthly_digest_schedule_conditions(db_manager, oversized_calendar
 
 
 @pytest.mark.asyncio
-async def test_tv_schedule_skips_tmdb_when_tvmaze_succeeds_and_falls_back_on_error():
+async def test_tv_schedule_uses_tmdb_fallback_when_tvmaze_has_no_episode_in_window():
     today = date.today()
     soon_str = (today + timedelta(days=1)).isoformat()
     later_str = (today + timedelta(days=20)).isoformat()
@@ -233,6 +233,7 @@ async def test_tv_schedule_skips_tmdb_when_tvmaze_succeeds_and_falls_back_on_err
         if tvmaze_id == 101:
             return {"name": "Hiatus Show", "_embedded": {"nextepisode": None}}
         if tvmaze_id == 102:
+            # TVMaze nextepisode is outside the 7-day window (e.g., Dexter-style date mismatch).
             return {"name": "Later Show", "_embedded": {"nextepisode": {"airdate": later_str, "season": 1, "number": 2, "name": "Far"}}}
         if tvmaze_id == 103:
             return {"name": "Soon Show", "_embedded": {"nextepisode": {"airdate": soon_str, "season": 1, "number": 1, "name": "Drop"}}}
@@ -244,6 +245,9 @@ async def test_tv_schedule_skips_tmdb_when_tvmaze_succeeds_and_falls_back_on_err
 
     def fake_tmdb_details(show_id):
         tmdb_calls.append(show_id)
+        if show_id == 2:
+            # TMDB has a broadcast date inside the 7-day window.
+            return {"name": "Later Show", "next_episode_to_air": {"air_date": soon_str, "season_number": 2, "episode_number": 9, "name": "TMDB Date"}}
         if show_id == 4:
             return {"name": "No TVMaze Show", "next_episode_to_air": {"air_date": soon_str, "season_number": 2, "episode_number": 3, "name": "TMDB Ep"}}
         if show_id == 5:
@@ -266,34 +270,48 @@ async def test_tv_schedule_skips_tmdb_when_tvmaze_succeeds_and_falls_back_on_err
     ):
         await cog.tv_schedule.callback(cog, ctx, days=7)
 
-    assert sorted(tmdb_calls) == [4, 5]
+    # Soon Show (id=3) was resolved by TVMaze so TMDB is skipped; all others fall back to TMDB.
+    assert sorted(tmdb_calls) == [1, 2, 4, 5]
     cog.send_response.assert_awaited_once()
     embed = cog.send_response.await_args.kwargs["embed"]
     assert len(embed.fields) == 1
     field_text = embed.fields[0].value
     assert "Soon Show" in field_text
+    assert "Later Show" in field_text
     assert "No TVMaze Show" in field_text
     assert "Error Show" in field_text
     assert "Hiatus Show" not in field_text
-    assert "Later Show" not in field_text
 
 
 @pytest.mark.asyncio
-async def test_fetch_monthly_schedule_skips_tmdb_when_tvmaze_has_episodes_outside_month():
+async def test_fetch_monthly_schedule_uses_tmdb_fallback_when_tvmaze_has_no_episode_in_month():
     subs = [
         {"show_tmdb_id": 1, "show_name": "Other Month Show", "show_tvmaze_id": 201},
         {"show_tmdb_id": 2, "show_name": "Failing TVMaze Show", "show_tvmaze_id": 202},
+        {"show_tmdb_id": 3, "show_name": "In Month Show", "show_tvmaze_id": 203},
     ]
 
     def fake_tvmaze_episodes(tvmaze_id):
         if tvmaze_id == 201:
             return [{"id": 1, "name": "July Ep", "season": 1, "number": 1, "airdate": "2026-07-15"}]
+        if tvmaze_id == 203:
+            return [{"id": 3, "name": "August TVMaze", "season": 1, "number": 3, "airdate": "2026-08-12"}]
         raise RuntimeError("TVMaze error")
 
     tmdb_calls = []
 
     def fake_tmdb_details(show_id):
         tmdb_calls.append(show_id)
+        if show_id == 1:
+            return {
+                "name": "Other Month Show",
+                "next_episode_to_air": {
+                    "air_date": "2026-08-25",
+                    "season_number": 1,
+                    "episode_number": 2,
+                    "name": "August TMDB Date",
+                },
+            }
         return {
             "name": "Failing TVMaze Show",
             "next_episode_to_air": {
@@ -317,10 +335,15 @@ async def test_fetch_monthly_schedule_skips_tmdb_when_tvmaze_has_episodes_outsid
     ):
         episodes = await cog._fetch_monthly_schedule(123, 2026, 8)
 
-    assert tmdb_calls == [2]
-    assert len(episodes) == 1
-    assert episodes[0]["show_name"] == "Failing TVMaze Show"
-    assert episodes[0]["source"] == "TMDB"
+    # In Month Show (id=3) stays on TVMaze; shows 1 and 2 fall back to TMDB.
+    assert sorted(tmdb_calls) == [1, 2]
+    assert {ep["show_name"] for ep in episodes} == {"In Month Show", "Other Month Show", "Failing TVMaze Show"}
+    sources = {ep["show_name"]: ep["source"] for ep in episodes}
+    assert sources == {
+        "In Month Show": "TVMaze",
+        "Other Month Show": "TMDB",
+        "Failing TVMaze Show": "TMDB",
+    }
 
 
 @pytest.mark.asyncio
