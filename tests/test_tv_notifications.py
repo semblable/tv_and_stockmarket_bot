@@ -121,3 +121,107 @@ async def test_episode_alert_retries_failed_dm(db_manager, monkeypatch, episode_
     await cog.check_new_episodes()
 
     assert user.send.await_count == 2
+
+
+def test_get_episode_release_dt_utc_handles_streaming_and_broadcast():
+    # Blank airtime on a winter date -> 00:00 PST (08:00 UTC), overriding TVMaze's 12:00 UTC placeholder.
+    winter_streaming = {
+        "airdate": "2026-12-25",
+        "airtime": "",
+        "airstamp": "2026-12-25T12:00:00+00:00",
+    }
+    assert TVShows._get_episode_release_dt_utc(winter_streaming) == datetime(2026, 12, 25, 8, 0, tzinfo=timezone.utc)
+
+    # Blank airtime on a summer date -> 00:00 PDT (07:00 UTC).
+    summer_streaming = {
+        "airdate": "2026-07-01",
+        "airtime": "",
+        "airstamp": "2026-07-01T12:00:00+00:00",
+    }
+    assert TVShows._get_episode_release_dt_utc(summer_streaming) == datetime(2026, 7, 1, 7, 0, tzinfo=timezone.utc)
+
+    # Non-empty airtime (broadcast) -> keep TVMaze's exact airstamp.
+    broadcast = {
+        "airdate": "2026-08-09",
+        "airtime": "21:00",
+        "airstamp": "2026-08-10T01:00:00+00:00",
+    }
+    assert TVShows._get_episode_release_dt_utc(broadcast) == datetime(2026, 8, 10, 1, 0, tzinfo=timezone.utc)
+
+    # Missing "airtime" key -> keep TVMaze's exact airstamp for backward compatibility.
+    minimal = {
+        "airdate": "2026-12-25",
+        "airstamp": "2026-12-25T12:00:00+00:00",
+    }
+    assert TVShows._get_episode_release_dt_utc(minimal) == datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_streaming_premiere_notifies_at_pacific_midnight_and_catches_multi_episode_drop(db_manager, monkeypatch):
+    import cogs.tv_shows as tv_shows_mod
+
+    user_id = 777
+    tmdb_id = 99999
+    tvmaze_id = 68803
+    assert db_manager.add_tv_show_subscription(user_id, tmdb_id, "Harry Potter", None, tvmaze_id)
+
+    ep1 = {
+        "id": 3581384,
+        "season": 1,
+        "number": 1,
+        "name": "The Boy Who Lived",
+        "airdate": "2026-12-25",
+        "airtime": "",
+        "airstamp": "2026-12-25T12:00:00+00:00",
+    }
+    ep2 = {
+        "id": 3842044,
+        "season": 1,
+        "number": 2,
+        "name": "The Sorting Hat",
+        "airdate": "2026-12-25",
+        "airtime": "",
+        "airstamp": "2026-12-25T12:00:00+00:00",
+    }
+
+    current_now = datetime(2026, 12, 25, 7, 30, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return current_now.replace(tzinfo=None)
+            return current_now.astimezone(tz)
+
+    monkeypatch.setattr(tv_shows_mod, "datetime", FrozenDateTime)
+    monkeypatch.setattr(
+        tvmaze_client,
+        "get_show_details",
+        lambda *_: {"name": "Harry Potter", "_embedded": {"previousepisode": None, "nextepisode": ep1}},
+    )
+    get_episodes = MagicMock(return_value=[ep1, ep2])
+    monkeypatch.setattr(tvmaze_client, "get_show_episodes", get_episodes)
+
+    user = SimpleNamespace(send=AsyncMock())
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop(), fetch_user=AsyncMock(return_value=user))
+    cog.db_manager = db_manager
+
+    # 07:30 UTC (08:30 CET, before 00:00 PST): no DM yet.
+    await cog.check_new_episodes()
+    user.send.assert_not_awaited()
+
+    # 08:15 UTC (09:15 CET, after 00:00 PST, before fake 12:00 UTC airstamp, previousepisode is None):
+    # fetches full episode list and sends one combined DM with S01E01 and S01E02.
+    current_now = datetime(2026, 12, 25, 8, 15, tzinfo=timezone.utc)
+    await cog.check_new_episodes()
+    get_episodes.assert_called_with(tvmaze_id)
+    user.send.assert_awaited_once()
+    embed = user.send.await_args.kwargs["embed"]
+    assert "Harry Potter" in embed.title
+    assert [field.name for field in embed.fields] == ["S01E01", "S01E02"]
+
+    # 12:15 UTC (after fake 12:00 UTC airstamp): no duplicate alerts.
+    current_now = datetime(2026, 12, 25, 12, 15, tzinfo=timezone.utc)
+    await cog.check_new_episodes()
+    user.send.assert_awaited_once()

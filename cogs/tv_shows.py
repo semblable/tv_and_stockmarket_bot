@@ -14,6 +14,11 @@ import typing
 from utils.paginator import BasePaginatorView, SelectionView, NUMBER_EMOJIS
 from utils.timezone_utils import tzinfo_from_name
 
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None
+
 logger = logging.getLogger(__name__)
 
 ITEMS_PER_PAGE_DEFAULT = 5
@@ -149,10 +154,37 @@ class TVShows(commands.Cog):
         except Exception:
             return None
 
+    @staticmethod
+    def _streaming_release_dt_utc(air_date_str: typing.Optional[str]) -> typing.Optional[datetime]:
+        """
+        TVMaze sets `airtime: ""` and synthesizes a noon-UTC `airstamp` (12:00:00+00:00)
+        for streaming/webChannel episodes without a broadcast time.
+        Map their `airdate` to 00:00 America/Los_Angeles (08:00 UTC / 09:00 CET in winter,
+        07:00 UTC / 09:00 CEST in summer), falling back to fixed UTC-8 if zoneinfo data
+        is unavailable.
+        """
+        if not air_date_str or not isinstance(air_date_str, str):
+            return None
+        try:
+            air_day = date.fromisoformat(air_date_str.strip())
+        except ValueError:
+            return None
+        pacific_tz = timezone(timedelta(hours=-8), name="PST")
+        if ZoneInfo is not None:
+            try:
+                pacific_tz = ZoneInfo("America/Los_Angeles")
+            except Exception:
+                pass
+        return datetime(air_day.year, air_day.month, air_day.day, 0, 0, tzinfo=pacific_tz).astimezone(timezone.utc)
+
     @classmethod
     def _get_episode_release_dt_utc(cls, ep: dict) -> typing.Optional[datetime]:
         if not ep or not isinstance(ep, dict):
             return None
+        if "airtime" in ep and not str(ep.get("airtime") or "").strip():
+            streaming_dt = cls._streaming_release_dt_utc(ep.get("airdate"))
+            if streaming_dt:
+                return streaming_dt
         dt = cls._parse_tvmaze_airstamp_to_utc(ep.get("airstamp"))
         if dt:
             return dt
@@ -1338,15 +1370,17 @@ class TVShows(commands.Cog):
                             if 'nextepisode' in embedded and embedded['nextepisode']:
                                 n_release_dt = self._get_episode_release_dt_utc(embedded['nextepisode'])
                                 if n_release_dt:
-                                    # If the next episode is within the next 24h, it's worth fetching the full list
-                                    if now_utc <= n_release_dt <= (now_utc + timedelta(hours=24)):
+                                    # Fetch the full list if the next episode is upcoming within 24h
+                                    # or already released within the lookback window (catches batch drops
+                                    # before TVMaze rotates nextepisode -> previousepisode).
+                                    if window_start_utc <= n_release_dt <= (now_utc + timedelta(hours=24)):
                                         check_full_list = True
                                 else:
                                     n_air_date = embedded['nextepisode'].get('airdate')
                                     if n_air_date:
                                         try:
                                             n_date = datetime.strptime(n_air_date, '%Y-%m-%d').date()
-                                            if n_date == today_utc:
+                                            if (today_utc - timedelta(days=7)) <= n_date <= today_utc:
                                                 check_full_list = True
                                         except ValueError:
                                             pass
