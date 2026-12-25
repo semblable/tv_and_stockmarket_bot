@@ -1,10 +1,42 @@
 import requests
 import logging
+import threading
+import time
 import urllib.parse
+
+from utils.api_utils import ttl_cache
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.tvmaze.com"
+
+_thread_local = threading.local()
+_ORIGINAL_REQUESTS_GET = requests.get
+
+
+def _get_session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
+    return session
+
+
+def _http_get(url: str, **kwargs) -> requests.Response:
+    getter = requests.get if requests.get is not _ORIGINAL_REQUESTS_GET else _get_session().get
+    response = None
+    for attempt in range(3):
+        response = getter(url, **kwargs)
+        if response.status_code == 429 and attempt < 2:
+            retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+            try:
+                delay = min(float(retry_after), 5.0) if retry_after is not None else 1.0 * (attempt + 1)
+            except (TypeError, ValueError):
+                delay = 1.0 * (attempt + 1)
+            time.sleep(max(0.1, delay))
+            continue
+        return response
+    return response
 
 class TVMazeError(Exception):
     """Base exception for TVMaze API errors."""
@@ -27,7 +59,7 @@ def search_shows(query: str) -> list[dict]:
     url = f"{BASE_URL}/search/shows?q={encoded_query}"
 
     try:
-        response = requests.get(url, timeout=10)
+        response = _http_get(url, timeout=10)
         response.raise_for_status()
         data = response.json()
         
@@ -45,20 +77,17 @@ def search_shows(query: str) -> list[dict]:
         logger.error(f"Error parsing TVMaze response for '{query}': {e}")
         raise TVMazeAPIError(f"Invalid API response: {e}") from e
 
-def get_show_details(tvmaze_id: int, embed: str | list[str] = None) -> dict:
-    """
-    Gets detailed information for a specific TV show by its TVMaze ID.
-    """
+@ttl_cache(seconds=600, maxsize=512)
+def _get_show_details_cached(tvmaze_id: int, embed_key: tuple[str, ...]) -> dict:
     url = f"{BASE_URL}/shows/{tvmaze_id}"
     params = {}
-    if embed:
-        if isinstance(embed, list):
-            params['embed[]'] = embed
-        else:
-            params['embed'] = embed
+    if len(embed_key) == 1:
+        params['embed'] = embed_key[0]
+    elif len(embed_key) > 1:
+        params['embed[]'] = list(embed_key)
 
     try:
-        response = requests.get(url, params=params, timeout=10)
+        response = _http_get(url, params=params, timeout=10)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -67,13 +96,27 @@ def get_show_details(tvmaze_id: int, embed: str | list[str] = None) -> dict:
         logger.error(f"Error fetching TVMaze details for ID {tvmaze_id}: {e}")
         raise TVMazeConnectionError(f"Connection error: {e}") from e
 
+def get_show_details(tvmaze_id: int, embed: str | list[str] | tuple[str, ...] = None) -> dict:
+    """
+    Gets detailed information for a specific TV show by its TVMaze ID.
+    """
+    if not embed:
+        embed_key: tuple[str, ...] = ()
+    elif isinstance(embed, str):
+        embed_key = (embed,)
+    else:
+        embed_key = tuple(sorted(embed))
+    return _get_show_details_cached(tvmaze_id, embed_key)
+
+get_show_details.cache_clear = _get_show_details_cached.cache_clear  # type: ignore[attr-defined]
+
 def lookup_show_by_imdb(imdb_id: str) -> dict:
     """
     Looks up a show on TVMaze using an IMDB ID.
     """
     url = f"{BASE_URL}/lookup/shows?imdb={imdb_id}"
     try:
-        response = requests.get(url, timeout=10, allow_redirects=True)
+        response = _http_get(url, timeout=10, allow_redirects=True)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -88,7 +131,7 @@ def lookup_show_by_thetvdb(thetvdb_id: int) -> dict:
     """
     url = f"{BASE_URL}/lookup/shows?thetvdb={thetvdb_id}"
     try:
-        response = requests.get(url, timeout=10, allow_redirects=True)
+        response = _http_get(url, timeout=10, allow_redirects=True)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -103,7 +146,7 @@ def get_episode_by_id(episode_id: int) -> dict:
     """
     url = f"{BASE_URL}/episodes/{episode_id}"
     try:
-        response = requests.get(url, timeout=10)
+        response = _http_get(url, timeout=10)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -112,13 +155,14 @@ def get_episode_by_id(episode_id: int) -> dict:
         logger.error(f"Error fetching TVMaze episode details for ID {episode_id}: {e}")
         raise TVMazeConnectionError(f"Connection error: {e}") from e
 
+@ttl_cache(seconds=600, maxsize=512)
 def get_show_episodes(tvmaze_id: int) -> list[dict]:
     """
     Gets a list of all episodes for a specific TV show by its TVMaze ID.
     """
     url = f"{BASE_URL}/shows/{tvmaze_id}/episodes"
     try:
-        response = requests.get(url, timeout=10)
+        response = _http_get(url, timeout=10)
         if response.status_code == 404:
             return []
         response.raise_for_status()

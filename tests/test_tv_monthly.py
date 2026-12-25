@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
 
@@ -213,3 +213,111 @@ async def test_monthly_digest_schedule_conditions(db_manager, oversized_calendar
         assert "file" not in message
     assert db_manager.get_user_preference(user_id, "last_sent_tv_monthly_digest") == "2026-09"
     assert db_manager.get_user_preference(opted_out_user_id, "last_sent_tv_monthly_digest") is None
+
+
+@pytest.mark.asyncio
+async def test_tv_schedule_skips_tmdb_when_tvmaze_succeeds_and_falls_back_on_error():
+    today = date.today()
+    soon_str = (today + timedelta(days=1)).isoformat()
+    later_str = (today + timedelta(days=20)).isoformat()
+
+    subs = [
+        {"show_tmdb_id": 1, "show_name": "Hiatus Show", "show_tvmaze_id": 101},
+        {"show_tmdb_id": 2, "show_name": "Later Show", "show_tvmaze_id": 102},
+        {"show_tmdb_id": 3, "show_name": "Soon Show", "show_tvmaze_id": 103},
+        {"show_tmdb_id": 4, "show_name": "No TVMaze Show", "show_tvmaze_id": None},
+        {"show_tmdb_id": 5, "show_name": "Error Show", "show_tvmaze_id": 105},
+    ]
+
+    def fake_tvmaze_details(tvmaze_id, embed):
+        if tvmaze_id == 101:
+            return {"name": "Hiatus Show", "_embedded": {"nextepisode": None}}
+        if tvmaze_id == 102:
+            return {"name": "Later Show", "_embedded": {"nextepisode": {"airdate": later_str, "season": 1, "number": 2, "name": "Far"}}}
+        if tvmaze_id == 103:
+            return {"name": "Soon Show", "_embedded": {"nextepisode": {"airdate": soon_str, "season": 1, "number": 1, "name": "Drop"}}}
+        if tvmaze_id == 105:
+            raise RuntimeError("TVMaze down")
+        return None
+
+    tmdb_calls = []
+
+    def fake_tmdb_details(show_id):
+        tmdb_calls.append(show_id)
+        if show_id == 4:
+            return {"name": "No TVMaze Show", "next_episode_to_air": {"air_date": soon_str, "season_number": 2, "episode_number": 3, "name": "TMDB Ep"}}
+        if show_id == 5:
+            return {"name": "Error Show", "next_episode_to_air": {"air_date": soon_str, "season_number": 1, "episode_number": 4, "name": "Fallback Ep"}}
+        return None
+
+    mock_db = MagicMock()
+    mock_db.get_user_tv_subscriptions.return_value = subs
+
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop())
+    cog.db_manager = mock_db
+    cog.send_response = AsyncMock()
+
+    ctx = SimpleNamespace(author=SimpleNamespace(id=123), defer=AsyncMock())
+
+    with (
+        patch("cogs.tv_shows.tvmaze_client.get_show_details", side_effect=fake_tvmaze_details),
+        patch("cogs.tv_shows.tmdb_client.get_show_details", side_effect=fake_tmdb_details),
+    ):
+        await cog.tv_schedule.callback(cog, ctx, days=7)
+
+    assert sorted(tmdb_calls) == [4, 5]
+    cog.send_response.assert_awaited_once()
+    embed = cog.send_response.await_args.kwargs["embed"]
+    assert len(embed.fields) == 1
+    field_text = embed.fields[0].value
+    assert "Soon Show" in field_text
+    assert "No TVMaze Show" in field_text
+    assert "Error Show" in field_text
+    assert "Hiatus Show" not in field_text
+    assert "Later Show" not in field_text
+
+
+@pytest.mark.asyncio
+async def test_fetch_monthly_schedule_skips_tmdb_when_tvmaze_has_episodes_outside_month():
+    subs = [
+        {"show_tmdb_id": 1, "show_name": "Other Month Show", "show_tvmaze_id": 201},
+        {"show_tmdb_id": 2, "show_name": "Failing TVMaze Show", "show_tvmaze_id": 202},
+    ]
+
+    def fake_tvmaze_episodes(tvmaze_id):
+        if tvmaze_id == 201:
+            return [{"id": 1, "name": "July Ep", "season": 1, "number": 1, "airdate": "2026-07-15"}]
+        raise RuntimeError("TVMaze error")
+
+    tmdb_calls = []
+
+    def fake_tmdb_details(show_id):
+        tmdb_calls.append(show_id)
+        return {
+            "name": "Failing TVMaze Show",
+            "next_episode_to_air": {
+                "air_date": "2026-08-20",
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "August Fallback",
+            },
+        }
+
+    mock_db = MagicMock()
+    mock_db.get_user_tv_subscriptions.return_value = subs
+
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop())
+    cog.db_manager = mock_db
+
+    with (
+        patch("cogs.tv_shows.tvmaze_client.get_show_episodes", side_effect=fake_tvmaze_episodes),
+        patch("cogs.tv_shows.tmdb_client.get_show_details", side_effect=fake_tmdb_details),
+    ):
+        episodes = await cog._fetch_monthly_schedule(123, 2026, 8)
+
+    assert tmdb_calls == [2]
+    assert len(episodes) == 1
+    assert episodes[0]["show_name"] == "Failing TVMaze Show"
+    assert episodes[0]["source"] == "TMDB"

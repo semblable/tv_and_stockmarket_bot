@@ -22,6 +22,7 @@ except Exception:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 ITEMS_PER_PAGE_DEFAULT = 5
+SCHEDULE_FETCH_CONCURRENCY = 6
 
 class MyTVShowsPaginatorView(BasePaginatorView):
     def __init__(self, *, timeout=300, user_id: int, all_subs: list, bot_instance, items_per_page: int = ITEMS_PER_PAGE_DEFAULT):
@@ -868,101 +869,94 @@ class TVShows(commands.Cog):
         schedule_end_date = today + timedelta(days=days)
 
         upcoming_episodes_by_date = {}
+        sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
 
-        if len(subscriptions) > 10:
-            await self.send_response(ctx, "You have many subscriptions! Generating your schedule might take a moment...", ephemeral=True)
-
-        for sub_idx, sub in enumerate(subscriptions):
+        async def _fetch_one(sub: dict) -> list[dict]:
             show_id = sub['show_tmdb_id']
             show_name_stored = sub['show_name']
             tvmaze_id = sub.get('show_tvmaze_id')
             logger.debug(f"tv_schedule: Processing subscription user {user_id}, show_id: {show_id}, tvmaze_id: {tvmaze_id}, name: {show_name_stored}")
 
-            episode_found = False
+            found_episodes: list[dict] = []
+            tvmaze_resolved = False
 
-            # 1. Try TVMaze
-            if tvmaze_id:
+            async with sem:
+                # 1. Try TVMaze (shares the 10-min cache with check_new_episodes)
+                if tvmaze_id:
+                    try:
+                        tvmaze_details = await self.bot.loop.run_in_executor(
+                            None, tvmaze_client.get_show_details, tvmaze_id, ['nextepisode', 'previousepisode']
+                        )
+                        if tvmaze_details:
+                            tvmaze_resolved = True
+                            embedded = tvmaze_details.get('_embedded', {})
+                            next_ep = embedded.get('nextepisode')
+
+                            if next_ep:
+                                air_date_str = next_ep.get('airdate')
+                                if air_date_str:
+                                    try:
+                                        ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
+                                        if today <= ep_air_date < schedule_end_date:
+                                            found_episodes.append({
+                                                'show_name': tvmaze_details.get('name', show_name_stored),
+                                                'season_number': next_ep.get('season', 0),
+                                                'episode_number': next_ep.get('number', 0),
+                                                'episode_name': next_ep.get('name', 'TBA'),
+                                                'air_date_obj': ep_air_date
+                                            })
+                                    except ValueError:
+                                        pass
+                    except Exception as e:
+                        logger.error(f"TVMaze schedule fetch failed for {show_id}: {e}")
+
+                if tvmaze_resolved:
+                    return found_episodes
+
+                # 2. Fallback to TMDB only if TVMaze ID is missing or TVMaze failed/returned None
                 try:
-                    tvmaze_details = await self.bot.loop.run_in_executor(None, tvmaze_client.get_show_details, tvmaze_id, "nextepisode")
-                    if tvmaze_details:
-                        embedded = tvmaze_details.get('_embedded', {})
-                        next_ep = embedded.get('nextepisode')
-                        
-                        if next_ep:
-                             air_date_str = next_ep.get('airdate')
-                             if air_date_str:
-                                 try:
-                                    ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
-                                    if today <= ep_air_date < schedule_end_date:
-                                        ep_name = next_ep.get('name', 'TBA')
-                                        ep_season = next_ep.get('season', 0)
-                                        ep_num = next_ep.get('number', 0)
-                                        current_show_name = tvmaze_details.get('name', show_name_stored)
+                    show_details_tmdb = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
+                    logger.debug(f"tv_schedule: TMDB details for show_id {show_id} (user {user_id}): {show_details_tmdb}")
 
-                                        episode_info = {
-                                            'show_name': current_show_name,
-                                            'season_number': ep_season,
-                                            'episode_number': ep_num,
-                                            'episode_name': ep_name,
-                                            'air_date_obj': ep_air_date
-                                        }
-                                        
-                                        if ep_air_date not in upcoming_episodes_by_date:
-                                            upcoming_episodes_by_date[ep_air_date] = []
-                                        upcoming_episodes_by_date[ep_air_date].append(episode_info)
-                                        episode_found = True
-                                 except ValueError: pass
+                    if show_details_tmdb and show_details_tmdb.get('next_episode_to_air'):
+                        next_ep = show_details_tmdb['next_episode_to_air']
+                        logger.debug(f"tv_schedule: Found next_episode_to_air for show_id {show_id} (user {user_id}): {next_ep.get('air_date')}")
+                        air_date_str = next_ep.get('air_date')
+
+                        if air_date_str:
+                            try:
+                                ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
+                                if today <= ep_air_date < schedule_end_date:
+                                    episode_info = {
+                                        'show_name': show_details_tmdb.get('name', show_name_stored),
+                                        'season_number': next_ep.get('season_number', 0),
+                                        'episode_number': next_ep.get('episode_number', 0),
+                                        'episode_name': next_ep.get('name', 'TBA'),
+                                        'air_date_obj': ep_air_date
+                                    }
+                                    found_episodes.append(episode_info)
+                                    logger.debug(f"tv_schedule: Added episode {episode_info.get('episode_name')} for show {show_id} (user {user_id}) on {ep_air_date} to schedule.")
+                            except ValueError:
+                                logger.warning(f"Could not parse air_date '{air_date_str}' for show ID {show_id} (user {user_id})")
+                            except Exception as e_inner:
+                                logger.error(f"Error processing episode for show ID {show_id} (user {user_id}): {e_inner}")
+                    elif show_details_tmdb:
+                        logger.debug(f"tv_schedule: No 'next_episode_to_air' data in TMDB details for show_id {show_id} (user {user_id}). Details: {show_details_tmdb}")
+                    else:
+                        logger.warning(f"tv_schedule: Received no TMDB details (None) for show_id {show_id} (user {user_id}).")
+
+                except TMDBError as e:
+                    logger.error(f"tv_schedule: TMDB Error fetching details for show ID {show_id}: {e}")
                 except Exception as e:
-                    logger.error(f"TVMaze schedule fetch failed for {show_id}: {e}")
+                    logger.error(f"Generic error fetching/processing show ID {show_id} (user {user_id}) in tv_schedule: {e}")
 
-            if episode_found:
-                continue
+            return found_episodes
 
-            # 2. Fallback to TMDB
-            try:
-                show_details_tmdb = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
-                logger.debug(f"tv_schedule: TMDB details for show_id {show_id} (user {user_id}): {show_details_tmdb}")
-
-                if show_details_tmdb and show_details_tmdb.get('next_episode_to_air'):
-                    next_ep = show_details_tmdb['next_episode_to_air']
-                    logger.debug(f"tv_schedule: Found next_episode_to_air for show_id {show_id} (user {user_id}): {next_ep.get('air_date')}")
-                    air_date_str = next_ep.get('air_date')
-
-                    if air_date_str:
-                        try:
-                            ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
-                            if today <= ep_air_date < schedule_end_date:
-                                ep_name = next_ep.get('name', 'TBA')
-                                ep_season = next_ep.get('season_number', 0) 
-                                ep_num = next_ep.get('episode_number', 0) 
-                                current_show_name = show_details_tmdb.get('name', show_name_stored)
-
-                                episode_info = {
-                                    'show_name': current_show_name,
-                                    'season_number': ep_season,
-                                    'episode_number': ep_num,
-                                    'episode_name': ep_name,
-                                    'air_date_obj': ep_air_date 
-                                }
-                                
-                                if ep_air_date not in upcoming_episodes_by_date:
-                                    upcoming_episodes_by_date[ep_air_date] = []
-                                upcoming_episodes_by_date[ep_air_date].append(episode_info)
-                                logger.debug(f"tv_schedule: Added episode {episode_info.get('episode_name')} for show {show_id} (user {user_id}) on {ep_air_date} to schedule.")
-                        except ValueError:
-                            logger.warning(f"Could not parse air_date '{air_date_str}' for show ID {show_id} (user {user_id})")
-                        except Exception as e_inner:
-                            logger.error(f"Error processing episode for show ID {show_id} (user {user_id}): {e_inner}")
-                elif show_details_tmdb:
-                    logger.debug(f"tv_schedule: No 'next_episode_to_air' data in TMDB details for show_id {show_id} (user {user_id}). Details: {show_details_tmdb}")
-                else:
-                    logger.warning(f"tv_schedule: Received no TMDB details (None) for show_id {show_id} (user {user_id}).")
-            
-            except TMDBError as e:
-                logger.error(f"tv_schedule: TMDB Error fetching details for show ID {show_id}: {e}")
-                continue
-            except Exception as e:
-                logger.error(f"Generic error fetching/processing show ID {show_id} (user {user_id}) in tv_schedule: {e}")
+        per_show_results = await asyncio.gather(*(_fetch_one(sub) for sub in subscriptions))
+        for episode_list in per_show_results:
+            for episode_info in episode_list:
+                ep_air_date = episode_info['air_date_obj']
+                upcoming_episodes_by_date.setdefault(ep_air_date, []).append(episode_info)
 
         if not upcoming_episodes_by_date:
             logger.info(f"tv_schedule: No upcoming episodes found for user {user_id}. Sending corresponding message.")
@@ -1026,72 +1020,79 @@ class TVShows(commands.Cog):
         month_start = date(year, month, 1)
         month_end = date(year, month, num_days)
 
-        episodes = []
+        sem = asyncio.Semaphore(SCHEDULE_FETCH_CONCURRENCY)
 
-        for sub in subscriptions:
+        async def _fetch_one(sub: dict) -> list[dict]:
             show_id = sub['show_tmdb_id']
             show_name = sub['show_name']
             tvmaze_id = sub.get('show_tvmaze_id')
 
-            show_episodes_found = False
+            show_episodes: list[dict] = []
+            tvmaze_resolved = False
 
-            # 1. TVMaze
-            if tvmaze_id:
-                try:
-                    all_eps = await self.bot.loop.run_in_executor(None, tvmaze_client.get_show_episodes, tvmaze_id)
-                    if all_eps and isinstance(all_eps, list):
-                        for ep in all_eps:
-                            airdate_str = ep.get('airdate')
-                            if not airdate_str:
-                                continue
-                            try:
-                                ep_date = datetime.strptime(airdate_str, "%Y-%m-%d").date()
-                                if month_start <= ep_date <= month_end:
-                                    episodes.append({
-                                        'show_name': show_name,
-                                        'show_id': show_id,
-                                        'season_number': ep.get('season', 0),
-                                        'episode_number': ep.get('number', 0),
-                                        'episode_name': ep.get('name', 'TBA'),
-                                        'air_date': airdate_str,
-                                        'air_date_obj': ep_date,
-                                        'air_datetime_utc': ep.get('airstamp'),
-                                        'rating': ep.get('rating', {}).get('average'),
-                                        'source': 'TVMaze'
-                                    })
-                                    show_episodes_found = True
-                            except ValueError:
-                                pass
-                except Exception as e:
-                    logger.debug(f"TVMaze monthly fetch error for show {show_id}: {e}")
-
-            # 2. TMDB fallback
-            if not show_episodes_found:
-                try:
-                    details = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
-                    if details:
-                        for key in ('next_episode_to_air', 'last_episode_to_air'):
-                            ep = details.get(key)
-                            if ep and ep.get('air_date'):
+            async with sem:
+                # 1. TVMaze
+                if tvmaze_id:
+                    try:
+                        all_eps = await self.bot.loop.run_in_executor(None, tvmaze_client.get_show_episodes, tvmaze_id)
+                        if isinstance(all_eps, list) and len(all_eps) > 0:
+                            tvmaze_resolved = True
+                            for ep in all_eps:
+                                airdate_str = ep.get('airdate')
+                                if not airdate_str:
+                                    continue
                                 try:
-                                    ep_date = datetime.strptime(ep['air_date'], "%Y-%m-%d").date()
+                                    ep_date = datetime.strptime(airdate_str, "%Y-%m-%d").date()
                                     if month_start <= ep_date <= month_end:
-                                        episodes.append({
-                                            'show_name': details.get('name', show_name),
+                                        show_episodes.append({
+                                            'show_name': show_name,
                                             'show_id': show_id,
-                                            'season_number': ep.get('season_number', 0),
-                                            'episode_number': ep.get('episode_number', 0),
+                                            'season_number': ep.get('season', 0),
+                                            'episode_number': ep.get('number', 0),
                                             'episode_name': ep.get('name', 'TBA'),
-                                            'air_date': ep['air_date'],
+                                            'air_date': airdate_str,
                                             'air_date_obj': ep_date,
-                                            'air_datetime_utc': None,
-                                            'rating': ep.get('vote_average'),
-                                            'source': 'TMDB'
+                                            'air_datetime_utc': ep.get('airstamp'),
+                                            'rating': ep.get('rating', {}).get('average'),
+                                            'source': 'TVMaze'
                                         })
                                 except ValueError:
                                     pass
-                except Exception as e:
-                    logger.debug(f"TMDB monthly fetch error for show {show_id}: {e}")
+                    except Exception as e:
+                        logger.debug(f"TVMaze monthly fetch error for show {show_id}: {e}")
+
+                # 2. TMDB fallback only if TVMaze ID is missing or TVMaze returned no data/errored
+                if not tvmaze_resolved:
+                    try:
+                        details = await self.bot.loop.run_in_executor(None, tmdb_client.get_show_details, show_id)
+                        if details:
+                            for key in ('next_episode_to_air', 'last_episode_to_air'):
+                                ep = details.get(key)
+                                if ep and ep.get('air_date'):
+                                    try:
+                                        ep_date = datetime.strptime(ep['air_date'], "%Y-%m-%d").date()
+                                        if month_start <= ep_date <= month_end:
+                                            show_episodes.append({
+                                                'show_name': details.get('name', show_name),
+                                                'show_id': show_id,
+                                                'season_number': ep.get('season_number', 0),
+                                                'episode_number': ep.get('episode_number', 0),
+                                                'episode_name': ep.get('name', 'TBA'),
+                                                'air_date': ep['air_date'],
+                                                'air_date_obj': ep_date,
+                                                'air_datetime_utc': None,
+                                                'rating': ep.get('vote_average'),
+                                                'source': 'TMDB'
+                                            })
+                                    except ValueError:
+                                        pass
+                    except Exception as e:
+                        logger.debug(f"TMDB monthly fetch error for show {show_id}: {e}")
+
+            return show_episodes
+
+        per_show_results = await asyncio.gather(*(_fetch_one(sub) for sub in subscriptions))
+        episodes = [ep for show_eps in per_show_results for ep in show_eps]
 
         # Deduplicate episodes by (show_name, season_number, episode_number, air_date)
         unique_episodes = {}
@@ -1535,8 +1536,7 @@ class TVShows(commands.Cog):
 
                                     if not already_notified:
                                         if not any(ep.get('id') == last_aired_ep.get('id') for ep in episodes_to_notify):
-                                            last_aired_ep['source'] = 'TMDB'
-                                            episodes_to_notify.append(last_aired_ep)
+                                            episodes_to_notify.append({**last_aired_ep, 'source': 'TMDB'})
                             except ValueError: pass
                     except Exception as e:
                         logger.error(f"TMDB fallback check failed for show {show_id}: {e}")

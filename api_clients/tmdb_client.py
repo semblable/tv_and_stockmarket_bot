@@ -4,13 +4,32 @@ import requests
 import os
 import sys
 import logging
+import threading
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 import config
+from utils.api_utils import ttl_cache
 
 logger = logging.getLogger(__name__)
 
 TMDB_API_KEY = config.TMDB_API_KEY
 BASE_URL = "https://api.themoviedb.org/3"
+
+_thread_local = threading.local()
+_ORIGINAL_REQUESTS_GET = requests.get
+
+
+def _get_session() -> requests.Session:
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
+    return session
+
+
+def _http_get(url: str, **kwargs) -> requests.Response:
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_session().get(url, **kwargs)
 
 class TMDBError(Exception):
     """Base exception for TMDB API errors."""
@@ -41,7 +60,7 @@ def search_tv_shows(query: str) -> list[dict]:
     search_url = f"{BASE_URL}/search/tv"
 
     try:
-        response = requests.get(search_url, params=params, timeout=15)
+        response = _http_get(search_url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         
@@ -68,6 +87,7 @@ def search_tv_shows(query: str) -> list[dict]:
         logger.error(f"Error parsing JSON response from TMDB (search_tv_shows): {e}")
         raise TMDBError(f"Invalid API response: {e}") from e
 
+@ttl_cache(seconds=600, maxsize=512)
 def get_show_details(show_id, append_to_response='next_episode_to_air,last_episode_to_air'):
     """
     Gets detailed information for a specific TV show by its TMDB ID.
@@ -87,7 +107,7 @@ def get_show_details(show_id, append_to_response='next_episode_to_air,last_episo
     details_url = f"{BASE_URL}/tv/{show_id}"
 
     try:
-        response = requests.get(details_url, params=params, timeout=15)
+        response = _http_get(details_url, params=params, timeout=15)
         response.raise_for_status()
         return response.json()
     except requests.exceptions.HTTPError as e:
@@ -117,7 +137,7 @@ def search_movie(query):
     search_url = f"{BASE_URL}/search/movie"
 
     try:
-        response = requests.get(search_url, params=params, timeout=15)
+        response = _http_get(search_url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         
@@ -163,7 +183,7 @@ def get_movie_details(movie_id, append_to_response='credits,keywords'):
     details_url = f"{BASE_URL}/movie/{movie_id}"
 
     try:
-        response = requests.get(details_url, params=params, timeout=15)
+        response = _http_get(details_url, params=params, timeout=15)
         response.raise_for_status()
         return response.json()
     except requests.exceptions.HTTPError as e:
@@ -198,7 +218,7 @@ def get_trending_tv_shows(time_window='week'):
     trending_url = f"{BASE_URL}/trending/tv/{time_window}"
 
     try:
-        response = requests.get(trending_url, params=params, timeout=15)
+        response = _http_get(trending_url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         
@@ -241,7 +261,7 @@ def get_upcoming_movies(region=None, page=1):
     upcoming_url = f"{BASE_URL}/movie/upcoming"
 
     try:
-        response = requests.get(upcoming_url, params=params, timeout=15)
+        response = _http_get(upcoming_url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         
@@ -285,7 +305,7 @@ def get_tv_on_the_air(page=1):
     on_the_air_url = f"{BASE_URL}/tv/on_the_air"
 
     try:
-        response = requests.get(on_the_air_url, params=params, timeout=15)
+        response = _http_get(on_the_air_url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         

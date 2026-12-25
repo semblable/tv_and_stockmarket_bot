@@ -38,6 +38,41 @@ def test_tvmaze_get_show_episodes(mock_get):
     assert len(result) == 1
     assert result[0]['name'] == "Pilot"
 
+
+@patch('api_clients.tvmaze_client.requests.get')
+def test_tvmaze_get_show_details_caches_and_normalizes_embed_list(mock_get):
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"id": 1, "name": "Cached Show"}
+    mock_get.return_value = mock_response
+
+    first = tvmaze_client.get_show_details(1, ['nextepisode', 'previousepisode'])
+    second = tvmaze_client.get_show_details(1, ['previousepisode', 'nextepisode'])
+
+    assert first == second == {"id": 1, "name": "Cached Show"}
+    assert mock_get.call_count == 1
+
+
+@patch('api_clients.tvmaze_client.time.sleep')
+@patch('api_clients.tvmaze_client.requests.get')
+def test_tvmaze_get_show_episodes_caches_and_retries_429(mock_get, mock_sleep):
+    rate_limited = MagicMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {"Retry-After": "0.1"}
+
+    ok_response = MagicMock()
+    ok_response.status_code = 200
+    ok_response.json.return_value = [{"id": 101, "name": "Pilot"}]
+
+    mock_get.side_effect = [rate_limited, ok_response]
+
+    first = tvmaze_client.get_show_episodes(42)
+    second = tvmaze_client.get_show_episodes(42)
+
+    assert first == second == [{"id": 101, "name": "Pilot"}]
+    assert mock_get.call_count == 2
+    mock_sleep.assert_called_once()
+
 # --- Yahoo Finance Tests ---
 
 @patch('api_clients.yahoo_finance_client.yf.Ticker')
