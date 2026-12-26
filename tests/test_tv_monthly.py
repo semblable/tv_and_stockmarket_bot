@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, AsyncMock, patch
 import pytest
 
 from cogs.tv_shows import TVShows
-from utils.timezone_utils import tzinfo_from_name
 
 
 def test_build_monthly_schedule_embed_with_episodes():

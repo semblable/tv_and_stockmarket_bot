@@ -75,7 +75,8 @@ class Settings(BaseSettings):
     WEBHOOK_RATE_LIMIT_PER_MIN: int = 30
     ALLOW_EXTERNAL_CHARTS: bool = True
 
-    # Timer / Firebase sync (owner-only feature)
+    # Bot owner & Timer / Firebase sync (owner-only features)
+    BOT_OWNER_ID: int = 0
     FIREBASE_DATABASE_URL: str = ""
     FIREBASE_DATABASE_SECRET: str = ""
     TIMER_OWNER_ID: int = 0
@@ -116,6 +117,7 @@ try:
     WEBHOOK_MAX_BYTES = settings.WEBHOOK_MAX_BYTES
     WEBHOOK_RATE_LIMIT_PER_MIN = settings.WEBHOOK_RATE_LIMIT_PER_MIN
     ALLOW_EXTERNAL_CHARTS = settings.ALLOW_EXTERNAL_CHARTS
+    BOT_OWNER_ID = settings.BOT_OWNER_ID
     FIREBASE_DATABASE_URL = settings.FIREBASE_DATABASE_URL
     FIREBASE_DATABASE_SECRET = settings.FIREBASE_DATABASE_SECRET
     TIMER_OWNER_ID = settings.TIMER_OWNER_ID

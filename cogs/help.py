@@ -67,7 +67,12 @@ class MyCustomHelpCommand(commands.HelpCommand):
                 truncated = True
                 break
             name = base_name if total == 1 else f"{base_name} ({idx}/{total})"
-            embed.add_field(name=name[:256], value=value, inline=inline)
+            field_name = name[:256]
+            # Discord caps total embed size at 6000 chars; keep headroom for footer.
+            if len(embed) + len(field_name) + len(value) > 5800:
+                truncated = True
+                break
+            embed.add_field(name=field_name, value=value, inline=inline)
             added_any = True
 
         return added_any, truncated
@@ -339,5 +344,172 @@ class MyCustomHelpCommand(commands.HelpCommand):
 
         embed = discord.Embed(title="Help Error", description=error_text, color=discord.Color.red())
         await self.get_destination().send(embed=embed)
+
+
+def _iter_tree_commands(bot: commands.Bot) -> Iterable[discord.app_commands.Command | discord.app_commands.Group]:
+    for cmd in bot.tree.get_commands():
+        yield cmd
+        if isinstance(cmd, discord.app_commands.Group):
+            for child in cmd.walk_commands():
+                yield child
+
+
+def _resolve_app_cmd_category(cmd: discord.app_commands.Command | discord.app_commands.Group) -> str:
+    binding = getattr(cmd, "binding", None)
+    if binding and hasattr(binding, "qualified_name"):
+        return binding.qualified_name
+    if isinstance(cmd, discord.app_commands.Group):
+        for child in cmd.walk_commands():
+            child_binding = getattr(child, "binding", None)
+            if child_binding and hasattr(child_binding, "qualified_name"):
+                return child_binding.qualified_name
+    return "General"
+
+
+def build_slash_help_embed(bot: commands.Bot, topic: Optional[str] = None) -> discord.Embed:
+    """Build a Discord embed for the `/help [topic]` slash command."""
+    helper = MyCustomHelpCommand()
+    color = helper.color
+    q = (topic or "").strip()
+
+    if q:
+        q_clean = q.lstrip("/").strip()[:100]
+        q_lower = re.sub(r"\s+", " ", q_clean).lower()
+        q_underscores = q_lower.replace(" ", "_")
+
+        # 1. Match a cog/category name (case-insensitive)
+        for cog_name, cog in bot.cogs.items():
+            if cog_name.lower() == q_lower or cog.qualified_name.lower() == q_lower:
+                embed = discord.Embed(title=f"{cog.qualified_name} Commands", color=color)
+                if cog.description:
+                    embed.description = cog.description
+                lines: List[str] = []
+                seen: set[str] = set()
+                seen_groups: set[str] = set()
+                for app_cmd in _iter_tree_commands(bot):
+                    if isinstance(app_cmd, discord.app_commands.Group):
+                        if _resolve_app_cmd_category(app_cmd) == cog.qualified_name:
+                            seen_groups.add(getattr(app_cmd, "qualified_name", app_cmd.name))
+                        continue
+                    if getattr(app_cmd, "binding", None) is cog:
+                        qn = getattr(app_cmd, "qualified_name", app_cmd.name)
+                        if qn in seen:
+                            continue
+                        seen.add(qn)
+                        desc = (getattr(app_cmd, "description", None) or "No description.").splitlines()[0]
+                        lines.append(f"`/{qn}` - {desc}")
+                for cmd in sorted(cog.get_commands(), key=lambda c: c.qualified_name):
+                    if cmd.hidden or cmd.qualified_name in seen or cmd.qualified_name in seen_groups:
+                        continue
+                    seen.add(cmd.qualified_name)
+                    desc = (cmd.description or cmd.short_doc or "").splitlines()[0]
+                    prefix = "/" if isinstance(cmd, (commands.HybridCommand, commands.HybridGroup)) else "!"
+                    entry = f"`{prefix}{cmd.qualified_name}`"
+                    if desc:
+                        entry += f" - {desc}"
+                    lines.append(entry)
+                if lines:
+                    _, truncated = helper._add_lines_as_fields(embed, "Commands", lines, inline=False)
+                    if truncated:
+                        embed.set_footer(text="List truncated due to Discord embed limits. Use /help <command> for details.")
+                else:
+                    embed.description = (embed.description + "\n" if embed.description else "") + "No commands in this category."
+                return embed
+
+        # 2. Match an app command or group: prioritize exact qualified_name before leaf name fallback
+        tree_cmds = list(_iter_tree_commands(bot))
+        matched_app_cmd = None
+        for app_cmd in tree_cmds:
+            qn = getattr(app_cmd, "qualified_name", app_cmd.name)
+            if qn.lower() == q_lower or qn.lower().replace(" ", "_") == q_underscores:
+                matched_app_cmd = app_cmd
+                break
+        if matched_app_cmd is None:
+            for app_cmd in tree_cmds:
+                if app_cmd.name.lower() == q_lower:
+                    matched_app_cmd = app_cmd
+                    break
+
+        if matched_app_cmd is not None:
+            qn = getattr(matched_app_cmd, "qualified_name", matched_app_cmd.name)
+            if isinstance(matched_app_cmd, discord.app_commands.Group):
+                embed = discord.Embed(title=f"Help: /{qn} (Group)", color=color)
+                embed.description = getattr(matched_app_cmd, "description", None) or "Command group."
+                sub_lines: List[str] = []
+                for child in sorted(matched_app_cmd.walk_commands(), key=lambda c: getattr(c, "qualified_name", c.name)):
+                    cqn = getattr(child, "qualified_name", child.name)
+                    cdesc = (getattr(child, "description", None) or "No description.").splitlines()[0]
+                    sub_lines.append(f"`/{cqn}` - {cdesc}")
+                if sub_lines:
+                    helper._add_lines_as_fields(embed, "Subcommands", sub_lines, inline=False)
+                cat = _resolve_app_cmd_category(matched_app_cmd)
+                if cat != "General":
+                    embed.set_footer(text=f"Category: {cat}")
+                return embed
+
+            embed = discord.Embed(title=f"Help: /{qn}", color=color)
+            embed.description = getattr(matched_app_cmd, "description", None) or "No detailed help available."
+            embed.add_field(name="Usage", value=f"`{helper._format_app_command_usage(matched_app_cmd)}`", inline=False)
+            params = getattr(matched_app_cmd, "parameters", []) or []
+            if params:
+                param_lines: List[str] = []
+                for p in params:
+                    p_name = getattr(p, "name", "param")
+                    p_desc = getattr(p, "description", None) or "No description."
+                    p_req = "Required" if bool(getattr(p, "required", False)) else "Optional"
+                    param_lines.append(f"**`{p_name}`** ({p_req}): {p_desc}")
+                helper._add_lines_as_fields(embed, "Parameters", param_lines, inline=False)
+            cat = _resolve_app_cmd_category(matched_app_cmd)
+            if cat != "General":
+                embed.set_footer(text=f"Category: {cat}")
+            return embed
+
+        # 3. Match a prefix command
+        prefix_cmd = bot.get_command(q_clean)
+        if prefix_cmd and not prefix_cmd.hidden:
+            embed = discord.Embed(title=f"Help: !{prefix_cmd.qualified_name}", color=color)
+            embed.description = prefix_cmd.help or prefix_cmd.description or "No detailed help available."
+            usage = f"!{prefix_cmd.qualified_name} {prefix_cmd.signature}".strip()
+            embed.add_field(name="Usage", value=f"`{usage}`", inline=False)
+            if prefix_cmd.cog_name:
+                embed.set_footer(text=f"Category: {prefix_cmd.cog_name}")
+            return embed
+
+        safe_q = q_clean.replace("`", "'")
+        return discord.Embed(
+            title="Help — Not Found",
+            description=f"No command or category named `{safe_q}` was found. Run `/help` to see all categories.",
+            color=discord.Color.red(),
+        )
+
+    # Default overview embed
+    embed = discord.Embed(title="TV, Stocks & Assistant Bot — Help", color=color)
+    embed.description = "\n".join(
+        [
+            "**Welcome!** I can help with entertainment tracking, stocks, weather, power outages, reminders, and productivity.",
+            "",
+            "Use `/help topic:<category>` or `/help topic:<command>` for full details.",
+        ]
+    )
+
+    by_category: dict[str, List[str]] = {}
+    for top_cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
+        cat = _resolve_app_cmd_category(top_cmd)
+        desc = (getattr(top_cmd, "description", None) or "").splitlines()[0]
+        label = f"`/{top_cmd.name}`" + (f" — {desc}" if desc else "")
+        by_category.setdefault(cat, []).append(label)
+
+    truncated_any = False
+    for cat in sorted(by_category):
+        _, truncated = helper._add_lines_as_fields(embed, cat, by_category[cat], inline=False)
+        truncated_any = truncated_any or truncated
+
+    if not embed.fields:
+        embed.description = "No slash commands are currently registered."
+    elif truncated_any:
+        embed.set_footer(text="List truncated due to Discord embed limits. Use /help topic:<Category> for the full list.")
+
+    return embed
+
 
 # No setup(bot) function needed here if we import and assign in bot.py directly.

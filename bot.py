@@ -8,7 +8,7 @@ from discord.ext import commands
 from discord import app_commands # Required for @app_commands.describe
 import config  # For loading the bot token
 import os
-from cogs.help import MyCustomHelpCommand # Import the custom help command
+from cogs.help import MyCustomHelpCommand, build_slash_help_embed # Import the custom help command
 import asyncio
 import traceback # Added for detailed error logging
 import io
@@ -16,7 +16,7 @@ import base64
 import re
 from flask import Flask, request, jsonify
 from werkzeug.serving import WSGIRequestHandler
-from threading import Thread
+from threading import Lock, Thread
 from data_manager import DataManager # For API endpoints
 from typing import Optional
 from urllib.parse import unquote
@@ -36,6 +36,9 @@ log.info("Bot script started. Logging configured via logger.py.")
 
 # --- Webhook security helpers ---
 _WEBHOOK_RATE_BUCKETS: dict[str, deque[float]] = {}
+_WEBHOOK_RATE_LAST_SEEN: dict[str, float] = {}
+_WEBHOOK_RATE_LOCK = Lock()
+_WEBHOOK_RATE_MAX_BUCKETS = 2048
 
 def _rate_limit(key: str, limit: int, window_s: int) -> bool:
     """
@@ -45,23 +48,50 @@ def _rate_limit(key: str, limit: int, window_s: int) -> bool:
     if limit <= 0 or window_s <= 0:
         return True
     now = time.time()
-    bucket = _WEBHOOK_RATE_BUCKETS.get(key)
-    if bucket is None:
-        bucket = deque()
-        _WEBHOOK_RATE_BUCKETS[key] = bucket
     cutoff = now - window_s
-    while bucket and bucket[0] < cutoff:
-        bucket.popleft()
-    if len(bucket) >= limit:
-        return False
-    bucket.append(now)
-    return True
+    with _WEBHOOK_RATE_LOCK:
+        # Periodically evict stale buckets so random-token probes cannot leak memory.
+        if len(_WEBHOOK_RATE_BUCKETS) >= _WEBHOOK_RATE_MAX_BUCKETS:
+            stale_keys = [
+                k for k, b in _WEBHOOK_RATE_BUCKETS.items()
+                if not b or b[-1] < cutoff
+            ]
+            for k in stale_keys:
+                del _WEBHOOK_RATE_BUCKETS[k]
+                _WEBHOOK_RATE_LAST_SEEN.pop(k, None)
+            if len(_WEBHOOK_RATE_BUCKETS) >= _WEBHOOK_RATE_MAX_BUCKETS and key not in _WEBHOOK_RATE_BUCKETS:
+                # Prefer evicting non-full (non-throttled) buckets before active rate-limited ones,
+                # ordering by last_seen so repeatedly rejected attackers stay pinned.
+                evict_key = min(
+                    _WEBHOOK_RATE_BUCKETS,
+                    key=lambda k: (
+                        len(_WEBHOOK_RATE_BUCKETS[k]) >= limit,
+                        _WEBHOOK_RATE_LAST_SEEN.get(k, _WEBHOOK_RATE_BUCKETS[k][-1]),
+                    ),
+                )
+                del _WEBHOOK_RATE_BUCKETS[evict_key]
+                _WEBHOOK_RATE_LAST_SEEN.pop(evict_key, None)
+
+        bucket = _WEBHOOK_RATE_BUCKETS.get(key)
+        if bucket is None:
+            bucket = deque()
+            _WEBHOOK_RATE_BUCKETS[key] = bucket
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        _WEBHOOK_RATE_LAST_SEEN[key] = now
+        if len(bucket) >= limit:
+            return False
+        bucket.append(now)
+        return True
 
 def _get_client_ip() -> str:
-    # Best-effort client IP extraction (handles common proxy header).
+    # Behind Caddy reverse proxy, the rightmost X-Forwarded-For entry is added
+    # by the trusted proxy and cannot be spoofed by the upstream client.
     xff = request.headers.get("X-Forwarded-For", "")
     if xff:
-        return xff.split(",")[0].strip()
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.remote_addr or "unknown"
 
 def _enable_dm_for_app_commands(bot: commands.Bot) -> None:
@@ -234,7 +264,7 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         return
 
     command_name = ctx.command.qualified_name if ctx.command else "unknown_command"
-    log.error(f"Unhandled error in command '{command_name}': {original}", exc_info=True)
+    log.error(f"Unhandled error in command '{command_name}': {original}", exc_info=original)
 
 
 # --- Flask Web Server for Render Uptime ---
@@ -245,6 +275,20 @@ flask_app = Flask(__name__)
 @flask_app.route('/health')
 def home():
     return "Bot is alive and kicking!", 200 # Endpoint for uptime monitor
+
+
+@flask_app.route('/ready')
+def readiness():
+    db_ok = False
+    if getattr(bot, "db_manager", None) is not None:
+        try:
+            row = bot.db_manager._execute_query("SELECT 1 AS ok", fetch_one=True)
+            db_ok = bool(row)
+        except Exception:
+            db_ok = False
+    discord_ready = bool(bot.is_ready())
+    status = 200 if (discord_ready and db_ok) else 503
+    return jsonify({"ok": status == 200, "discord_ready": discord_ready, "db_ok": db_ok}), status
 
 async def _deliver_webhook_report(
     user_id: int,
@@ -385,10 +429,12 @@ def webhook_report(token: str):
         if not hmac.compare_digest(signature, expected_header):
             return jsonify({"ok": False, "error": "invalid_signature"}), 401
 
-    # Rate limit per token + IP (default 30 req/min)
+    # Rate limit independently per IP (blocks token enumeration) and per token (blocks distributed floods)
     rl_limit = int(getattr(config, "WEBHOOK_RATE_LIMIT_PER_MIN", 30) or 30)
-    rl_key = f"{token}:{_get_client_ip()}"
-    if not _rate_limit(rl_key, rl_limit, 60):
+    client_ip = _get_client_ip()
+    if not _rate_limit(f"ip:{client_ip}", rl_limit, 60):
+        return jsonify({"ok": False, "error": "rate_limited"}), 429
+    if not _rate_limit(f"token:{token}", rl_limit, 60):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
 
     try:
@@ -500,7 +546,7 @@ class ReportWebhookRequestHandler(WSGIRequestHandler):
 def run_flask():
     # Use '0.0.0.0' to be accessible externally.
     # Render typically sets the PORT environment variable.
-    port = int(os.environ.get("PORT", 5000)) # Default to 5000 if PORT not set
+    port = int(os.environ.get("PORT", "5000")) # Default to 5000 if PORT not set
     log.info(f"Starting Flask server on port {port}...")
     flask_app.run(host='0.0.0.0', port=port, request_handler=ReportWebhookRequestHandler)
 
@@ -520,6 +566,11 @@ async def on_ready():
         log.info("Custom presence set successfully.")
     except Exception as e:
         log.warning(f"Could not set custom presence: {e}")
+
+    # on_ready fires on every gateway reconnect; sync slash commands only once per process.
+    if getattr(bot, "_commands_synced_once", False):
+        log.info("Slash commands already synced in this session; skipping reconnect re-sync.")
+        return
     
     # Log bot's current permissions to check for applications.commands scope
     try:
@@ -541,6 +592,7 @@ async def on_ready():
 
     # Sync commands
     commands_synced = False
+    global_synced = False
     try:
         # Make sure commands are DM-capable before syncing them to Discord.
         _enable_dm_for_app_commands(bot)
@@ -575,6 +627,7 @@ async def on_ready():
         try:
             synced = await bot.tree.sync()
             log.info(f"✅ Successfully synced {len(synced)} command(s) globally")
+            global_synced = True
             if not commands_synced:
                 commands_synced = True
         except discord.Forbidden as e:
@@ -593,7 +646,23 @@ async def on_ready():
         log.error("🔧 SOLUTION: Ensure bot has 'bot' AND 'applications.commands' scopes when added to server")
         log.error("🔧 REINVITE: Use this URL pattern: https://discord.com/api/oauth2/authorize?client_id=YOUR_BOT_ID&permissions=8&scope=bot%20applications.commands")
     else:
+        if global_synced:
+            bot._commands_synced_once = True
         log.info("🎉 Command sync completed successfully!")
+
+# --- Slash Help Command ---
+@bot.tree.command(name="help", description="Show bot commands or help for a specific command or category.")
+@app_commands.describe(
+    topic="Optional command name or category name (e.g., weather, Stocks, mood)."
+)
+async def slash_help(
+    interaction: discord.Interaction,
+    topic: Optional[app_commands.Range[str, 1, 100]] = None,
+):
+    """Displays categorized slash command help."""
+    embed = build_slash_help_embed(bot, topic)
+    effective_ephemeral = interaction.guild is not None
+    await interaction.response.send_message(embed=embed, ephemeral=effective_ephemeral)
 
 # --- Basic Slash Command (Example) ---
 @bot.hybrid_command(name="ping", description="Checks bot latency and responds with Pong!")
@@ -661,10 +730,14 @@ async def main():
     
     # Start the bot
     log.info("Starting Discord bot...")
-    if config.DISCORD_BOT_TOKEN:
-        await bot.start(config.DISCORD_BOT_TOKEN)
-    else:
-        log.critical("Bot token not found at the point of starting the bot.")
+    try:
+        if config.DISCORD_BOT_TOKEN:
+            await bot.start(config.DISCORD_BOT_TOKEN)
+        else:
+            log.critical("Bot token not found at the point of starting the bot.")
+    finally:
+        if getattr(bot, "db_manager", None) is not None:
+            bot.db_manager.close()
 
 if __name__ == "__main__":
     log.info("Starting bot execution from __main__.")

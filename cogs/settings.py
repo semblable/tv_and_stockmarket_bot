@@ -584,12 +584,16 @@ class SettingsCog(commands.Cog, name="Settings"):
         """
         await self.webhook_link(ctx, name=name, reset=True)
 
+    @staticmethod
+    def _get_owner_id() -> int:
+        return int(getattr(config, "BOT_OWNER_ID", 0) or 0) or int(getattr(config, "TIMER_OWNER_ID", 0) or 0)
+
     @settings_group.command(name="backup_download", aliases=["backup_now", "db_backup"])
     @app_commands.describe()
     async def backup_download(self, ctx: commands.Context):
         """Send a fresh database backup to your DMs (Owner only)."""
-        owner_id = int(getattr(config, "TIMER_OWNER_ID", 0) or 0)
-        if ctx.author.id != owner_id:
+        owner_id = self._get_owner_id()
+        if not owner_id or ctx.author.id != owner_id:
             await self._send_ctx(ctx, "❌ This command is restricted to the bot owner.", ephemeral=True)
             return
 
@@ -622,7 +626,7 @@ class SettingsCog(commands.Cog, name="Settings"):
         if now.day != 1 or now.hour < 4:
             return
 
-        owner_id = int(getattr(config, "TIMER_OWNER_ID", 0) or 0)
+        owner_id = self._get_owner_id()
         if not owner_id:
             return
 

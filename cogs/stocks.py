@@ -1169,8 +1169,10 @@ class Stocks(commands.Cog):
             embed.add_field(name="Holdings" if field_count == 0 else "Holdings (Cont.)", value=current_field_value, inline=False)
 
         if status_msg:
-            try: await status_msg.delete()
-            except: pass
+            try:
+                await status_msg.delete()
+            except discord.HTTPException:
+                pass
             
         await ctx.send(embed=embed, ephemeral=False)
 
@@ -1758,7 +1760,7 @@ class Stocks(commands.Cog):
     async def check_corporate_events_error(self, error: Exception):
         # tasks.loop stops permanently if an exception escapes the body; log it
         # and restart so the daily earnings check survives transient failures.
-        logger.error(f"Corporate events task crashed: {error}", exc_info=True)
+        logger.error(f"Corporate events task crashed: {error}", exc_info=error)
         if not self.check_corporate_events.is_running():
             self.check_corporate_events.restart()
 

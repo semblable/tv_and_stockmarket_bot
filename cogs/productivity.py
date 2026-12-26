@@ -454,7 +454,8 @@ class ProductivityCog(commands.Cog, name="Productivity"):
             end_local_as_utc = end_local_dt.astimezone(timezone.utc)
             stats = await self.bot.loop.run_in_executor(
                 None,
-                lambda: self.db_manager.get_habit_stats(
+                partial(
+                    self.db_manager.get_habit_stats,
                     guild_id,
                     int(user_id),
                     hid,
@@ -2127,12 +2128,14 @@ class ProductivityCog(commands.Cog, name="Productivity"):
             class HabitDigestView(discord.ui.View):
                 def __init__(
                     self,
+                    user_id: int,
                     items: list[dict],
                     bot: commands.Bot,
                     db_manager,
                     timeout: int = 120,
                 ):
                     super().__init__(timeout=timeout)
+                    self.user_id = int(user_id)
                     self.items = items[:10]
                     self.bot = bot
                     self.db_manager = db_manager
@@ -2141,8 +2144,8 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                         label = f"✅ #{hid2}"
                         btn = discord.ui.Button(style=discord.ButtonStyle.success, label=label)
 
-                        async def _cb(interaction: discord.Interaction, _it=it):
-                            if interaction.user.id != uid_i:
+                        async def _cb(interaction: discord.Interaction, _it=it, _btn=btn):
+                            if interaction.user.id != self.user_id:
                                 await interaction.response.send_message("This isn't for you.", ephemeral=True)
                                 return
 
@@ -2164,14 +2167,14 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                                 None,
                                 self.db_manager.record_habit_checkin,
                                 int(_it.get("guild_id") or 0),
-                                uid_i,
+                                self.user_id,
                                 int(_it.get("habit_id")),
                                 "catch-up",
                                 _sqlite_utc_timestamp(next_due2),
                                 str(_it.get("checked_in_at_utc") or ""),
                             )
                             if ok2:
-                                btn.disabled = True
+                                _btn.disabled = True
                                 try:
                                     await interaction.response.edit_message(view=self)
                                 except Exception:
@@ -2188,7 +2191,7 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                         btn.callback = _cb  # type: ignore[assignment]
                         self.add_item(btn)
 
-            view = HabitDigestView(missed, self.bot, self.db_manager)
+            view = HabitDigestView(uid_i, missed, self.bot, self.db_manager)
             try:
                 await user.send(content=content, view=view)
             except discord.Forbidden:
@@ -2243,8 +2246,11 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                     if hasattr(self.db_manager, "refresh_stale_habit_due_date_any_scope"):
                         advanced = await self.bot.loop.run_in_executor(
                             None,
-                            lambda: self.db_manager.refresh_stale_habit_due_date_any_scope(
-                                uid, int(h.get("id") or 0), now_utc=now_str
+                            partial(
+                                self.db_manager.refresh_stale_habit_due_date_any_scope,
+                                uid,
+                                int(h.get("id") or 0),
+                                now_utc=now_str,
                             ),
                         )
                         if advanced:
@@ -2294,7 +2300,8 @@ class ProductivityCog(commands.Cog, name="Productivity"):
                     if hasattr(self.db_manager, "skip_overdue_habit_occurrence"):
                         await self.bot.loop.run_in_executor(
                             None,
-                            lambda: self.db_manager.skip_overdue_habit_occurrence(
+                            partial(
+                                self.db_manager.skip_overdue_habit_occurrence,
                                 gid_i,
                                 uid,
                                 int(hid),

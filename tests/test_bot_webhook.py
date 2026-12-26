@@ -28,6 +28,10 @@ def test_rate_limit_sliding_window():
 
 @pytest.fixture
 def webhook_client():
+    import bot as bot_mod
+
+    bot_mod._WEBHOOK_RATE_BUCKETS.clear()
+    bot_mod._WEBHOOK_RATE_LAST_SEEN.clear()
     client = flask_app.test_client()
     mock_db = MagicMock()
     mock_db.get_user_id_for_preference_value.return_value = "12345"
@@ -172,3 +176,98 @@ def test_webhook_report_invalid_token(webhook_client):
     )
     assert res.status_code == 404
     assert res.json == {"ok": False, "error": "invalid_token"}
+
+
+def test_webhook_rate_limit_blocks_token_enumeration_by_ip(webhook_client):
+    from bot import _WEBHOOK_RATE_BUCKETS
+
+    _WEBHOOK_RATE_BUCKETS.clear()
+    bot.db_manager.get_user_id_for_preference_value.return_value = None
+    with patch.object(config, "WEBHOOK_RATE_LIMIT_PER_MIN", 2):
+        # Spoofing the leftmost X-Forwarded-For entry must not bypass per-IP rate limiting
+        for idx in range(2):
+            res = webhook_client.post(
+                f"/webhook/report/probe_token_{idx}",
+                json={"content": "Hello"},
+                headers={"X-Forwarded-For": f"198.51.100.{idx}, 203.0.113.9"},
+            )
+            assert res.status_code == 404
+
+        blocked = webhook_client.post(
+            "/webhook/report/probe_token_2",
+            json={"content": "Hello"},
+            headers={"X-Forwarded-For": "198.51.100.99, 203.0.113.9"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json == {"ok": False, "error": "rate_limited"}
+
+
+def test_rate_limit_evicts_when_bucket_cap_exceeded(monkeypatch):
+    import bot as bot_mod
+
+    bot_mod._WEBHOOK_RATE_BUCKETS.clear()
+    bot_mod._WEBHOOK_RATE_LAST_SEEN.clear()
+    monkeypatch.setattr(bot_mod, "_WEBHOOK_RATE_MAX_BUCKETS", 5)
+
+    # Saturate an attacker key so it becomes rate-limited
+    assert _rate_limit("attacker", limit=2, window_s=60) is True
+    assert _rate_limit("attacker", limit=2, window_s=60) is True
+    assert _rate_limit("attacker", limit=2, window_s=60) is False
+
+    # Flood with distinct single-hit keys; attacker must NOT be evicted first
+    for idx in range(10):
+        assert _rate_limit(f"cap_key_{idx}", limit=2, window_s=60) is True
+    assert len(bot_mod._WEBHOOK_RATE_BUCKETS) <= 5
+    assert _rate_limit("attacker", limit=2, window_s=60) is False
+
+
+def test_ready_endpoint_reflects_discord_and_db_state(webhook_client):
+    bot.db_manager._execute_query.return_value = {"ok": 1}
+    with patch.object(bot, "is_ready", return_value=False):
+        res_not_ready = webhook_client.get("/ready")
+        assert res_not_ready.status_code == 503
+        assert res_not_ready.json["discord_ready"] is False
+        assert res_not_ready.json["db_ok"] is True
+
+    with patch.object(bot, "is_ready", return_value=True):
+        res_ready = webhook_client.get("/ready")
+        assert res_ready.status_code == 200
+        assert res_ready.json == {"ok": True, "discord_ready": True, "db_ok": True}
+
+
+def test_slash_help_embed_overview_command_and_not_found():
+    from cogs.help import build_slash_help_embed
+
+    overview = build_slash_help_embed(bot)
+    assert "Help" in overview.title
+    assert len(overview) <= 6000
+    assert any("ping" in (f.value or "") for f in overview.fields)
+
+    detail = build_slash_help_embed(bot, "ping")
+    assert detail.title == "Help: /ping"
+
+    # Very long topic must stay well under Discord's 4096-char description cap
+    missing = build_slash_help_embed(bot, "x" * 5000)
+    assert missing.title == "Help — Not Found"
+    assert len(missing.description or "") < 300
+
+
+@pytest.mark.asyncio
+async def test_on_ready_skips_command_resync_on_reconnect(monkeypatch):
+    from unittest.mock import AsyncMock
+    import bot as bot_mod
+
+    monkeypatch.setattr(bot, "_commands_synced_once", False, raising=False)
+    with (
+        patch.object(bot, "change_presence", new=AsyncMock()),
+        patch.object(bot, "application_info", new=AsyncMock(return_value=MagicMock(id=1, owner="owner"))),
+        patch.object(bot.tree, "sync", new=AsyncMock(return_value=[MagicMock()])) as mock_sync,
+    ):
+        await bot_mod.on_ready()
+        first_call_count = mock_sync.await_count
+        assert first_call_count >= 1
+        assert bot._commands_synced_once is True
+
+        await bot_mod.on_ready()
+        assert mock_sync.await_count == first_call_count
+

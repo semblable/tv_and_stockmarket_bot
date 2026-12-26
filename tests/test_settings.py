@@ -109,6 +109,25 @@ async def test_backup_download_owner(db_manager):
 
 
 @pytest.mark.asyncio
+async def test_backup_download_prefers_bot_owner_id(db_manager):
+    import asyncio
+    bot = MagicMock()
+    bot.loop = asyncio.get_event_loop()
+    cog = SettingsCog(bot, db_manager)
+    cog.backup_download.cog = cog
+    ctx = MagicMock()
+    ctx.author.id = 77777
+    ctx.author.send = AsyncMock()
+    ctx.send = AsyncMock()
+    ctx.interaction = None
+
+    with patch.object(config, "BOT_OWNER_ID", 77777), patch.object(config, "TIMER_OWNER_ID", 12345):
+        await cog.backup_download.callback(cog, ctx)
+        assert ctx.author.send.called
+        assert "Database Backup" in ctx.author.send.call_args[1]["content"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "archive", "dm"])
 async def test_monthly_backup_task_sends_on_first_of_month(db_manager, failure):
     import asyncio
