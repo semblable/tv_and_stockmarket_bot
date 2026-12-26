@@ -155,13 +155,14 @@ def test_get_episode_release_dt_utc_handles_streaming_and_broadcast():
     }
     assert TVShows._get_episode_release_dt_utc(minimal) == datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 
-    # TBA episode with blank airtime and null airstamp -> stays None (no fabricated time).
-    tba = {
-        "airdate": "2027-01-03",
-        "airtime": "",
-        "airstamp": None,
-    }
-    assert TVShows._get_episode_release_dt_utc(tba) is None
+    # TBA episode with blank airtime and null/blank airstamp -> stays None (no fabricated time).
+    for bad_airstamp in (None, "", "   "):
+        tba = {
+            "airdate": "2027-01-03",
+            "airtime": "",
+            "airstamp": bad_airstamp,
+        }
+        assert TVShows._get_episode_release_dt_utc(tba) is None
 
 
 @pytest.mark.asyncio

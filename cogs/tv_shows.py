@@ -183,7 +183,7 @@ class TVShows(commands.Cog):
     def _get_episode_release_dt_utc(cls, ep: dict) -> typing.Optional[datetime]:
         if not ep or not isinstance(ep, dict):
             return None
-        if "airtime" in ep and not str(ep.get("airtime") or "").strip() and ep.get("airstamp"):
+        if "airtime" in ep and not str(ep.get("airtime") or "").strip() and cls._parse_tvmaze_airstamp_to_utc(ep.get("airstamp")) is not None:
             streaming_dt = cls._streaming_release_dt_utc(ep.get("airdate"))
             if streaming_dt:
                 return streaming_dt
@@ -894,14 +894,14 @@ class TVShows(commands.Cog):
                             parsed_episodes: list[dict] = []
                             seen_ep_keys: set[tuple] = set()
                             for ep in (embedded.get('previousepisode'), embedded.get('nextepisode')):
-                                if not ep:
+                                if not isinstance(ep, dict):
                                     continue
                                 air_date_str = ep.get('airdate')
                                 if not air_date_str:
                                     continue
                                 try:
                                     ep_air_date = datetime.strptime(air_date_str, '%Y-%m-%d').date()
-                                except ValueError:
+                                except (ValueError, TypeError):
                                     continue
                                 if not (today <= ep_air_date < schedule_end_date):
                                     continue
@@ -918,7 +918,6 @@ class TVShows(commands.Cog):
                                 })
                             found_episodes.extend(parsed_episodes)
                     except Exception as e:
-                        found_episodes.clear()
                         logger.error(f"TVMaze schedule fetch failed for {show_id}: {e}")
 
             if found_episodes:
@@ -1051,6 +1050,8 @@ class TVShows(commands.Cog):
                         if isinstance(all_eps, list) and len(all_eps) > 0:
                             parsed_episodes: list[dict] = []
                             for ep in all_eps:
+                                if not isinstance(ep, dict):
+                                    continue
                                 airdate_str = ep.get('airdate')
                                 if not airdate_str:
                                     continue
@@ -1062,18 +1063,17 @@ class TVShows(commands.Cog):
                                             'show_id': show_id,
                                             'season_number': ep.get('season', 0),
                                             'episode_number': ep.get('number', 0),
-                                            'episode_name': ep.get('name', 'TBA'),
+                                            'episode_name': ep.get('name') or 'TBA',
                                             'air_date': airdate_str,
                                             'air_date_obj': ep_date,
                                             'air_datetime_utc': ep.get('airstamp'),
                                             'rating': (ep.get('rating') or {}).get('average'),
                                             'source': 'TVMaze'
                                         })
-                                except ValueError:
+                                except (ValueError, TypeError):
                                     pass
                             show_episodes.extend(parsed_episodes)
                     except Exception as e:
-                        show_episodes.clear()
                         logger.debug(f"TVMaze monthly fetch error for show {show_id}: {e}")
 
             # 2. TMDB fallback when TVMaze finds no episodes in the target month
@@ -1084,7 +1084,7 @@ class TVShows(commands.Cog):
                         if details:
                             for key in ('next_episode_to_air', 'last_episode_to_air'):
                                 ep = details.get(key)
-                                if ep and ep.get('air_date'):
+                                if isinstance(ep, dict) and ep.get('air_date'):
                                     try:
                                         ep_date = datetime.strptime(ep['air_date'], "%Y-%m-%d").date()
                                         if month_start <= ep_date <= month_end:
@@ -1093,14 +1093,14 @@ class TVShows(commands.Cog):
                                                 'show_id': show_id,
                                                 'season_number': ep.get('season_number', 0),
                                                 'episode_number': ep.get('episode_number', 0),
-                                                'episode_name': ep.get('name', 'TBA'),
+                                                'episode_name': ep.get('name') or 'TBA',
                                                 'air_date': ep['air_date'],
                                                 'air_date_obj': ep_date,
                                                 'air_datetime_utc': None,
                                                 'rating': ep.get('vote_average'),
                                                 'source': 'TMDB'
                                             })
-                                    except ValueError:
+                                    except (ValueError, TypeError):
                                         pass
                     except Exception as e:
                         logger.debug(f"TMDB monthly fetch error for show {show_id}: {e}")
@@ -1379,7 +1379,7 @@ class TVShows(commands.Cog):
                             used_source = "TVMaze"
                             actual_show_name_display = tvmaze_details.get('name', show_name_stored)
                             
-                            embedded = tvmaze_details.get('_embedded') or {}
+                            embedded = tvmaze_details.get('_embedded') if isinstance(tvmaze_details.get('_embedded'), dict) else {}
                             check_full_list = False
                             
                             # Check if we should fetch the full episode list
@@ -1668,7 +1668,8 @@ class TVShows(commands.Cog):
                                 d = ep.get("air_date")
                                 if isinstance(d, str) and d:
                                     ts = d
-                        return (ts, *self._episode_numbers(ep))
+                            return (ts, *self._episode_numbers(ep))
+                        return (ts, -1, -1)
 
                     most_recent_episode = max(episodes_to_notify, key=_last_notified_sort_key)
                     sub['last_notified_episode_details'] = most_recent_episode

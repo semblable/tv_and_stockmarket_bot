@@ -4,7 +4,10 @@ import requests
 import os
 import sys
 import logging
+import math
+import random
 import threading
+import time
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 import config
 from utils.api_utils import ttl_cache
@@ -27,9 +30,26 @@ def _get_session() -> requests.Session:
 
 
 def _http_get(url: str, **kwargs) -> requests.Response:
-    if requests.get is not _ORIGINAL_REQUESTS_GET:
-        return requests.get(url, **kwargs)
-    return _get_session().get(url, **kwargs)
+    getter = requests.get if requests.get is not _ORIGINAL_REQUESTS_GET else _get_session().get
+    max_attempts = 4
+    for attempt in range(max_attempts):
+        response = getter(url, **kwargs)
+        if response.status_code != 429 or attempt == max_attempts - 1:
+            return response
+        retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+        if hasattr(response, "close"):
+            response.close()
+        delay: float | None = None
+        if retry_after is not None:
+            try:
+                parsed = float(retry_after)
+                if math.isfinite(parsed) and parsed >= 0:
+                    delay = min(parsed, 10.0)
+            except (TypeError, ValueError):
+                pass
+        if delay is None:
+            delay = min(10.0, (1.5 * (2 ** attempt)) + random.uniform(0.1, 0.6))
+        time.sleep(max(0.1, delay))
 
 class TMDBError(Exception):
     """Base exception for TMDB API errors."""

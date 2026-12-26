@@ -443,3 +443,32 @@ async def test_fetch_monthly_schedule_handles_null_rating_and_empty_list_fallbac
     assert {ep["show_name"] for ep in episodes} == {"Null Rating Show", "Empty TVMaze Show"}
     null_rating_ep = next(ep for ep in episodes if ep["show_name"] == "Null Rating Show")
     assert null_rating_ep["rating"] is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_monthly_schedule_skips_malformed_items_and_normalizes_name():
+    subs = [{"show_tmdb_id": 1, "show_name": "Mixed Show", "show_tvmaze_id": 501}]
+
+    mixed_eps = [
+        None,
+        {"id": 2, "name": "Bad Date Type", "season": 1, "number": 1, "airdate": 12345},
+        {"id": 3, "name": None, "season": 1, "number": 2, "airdate": "2026-08-15", "rating": None},
+    ]
+
+    mock_db = MagicMock()
+    mock_db.get_user_tv_subscriptions.return_value = subs
+
+    cog = TVShows.__new__(TVShows)
+    cog.bot = SimpleNamespace(loop=asyncio.get_running_loop())
+    cog.db_manager = mock_db
+
+    with (
+        patch("cogs.tv_shows.tvmaze_client.get_show_episodes", return_value=mixed_eps),
+        patch("cogs.tv_shows.tmdb_client.get_show_details") as mock_tmdb,
+    ):
+        episodes = await cog._fetch_monthly_schedule(123, 2026, 8)
+
+    mock_tmdb.assert_not_called()
+    assert len(episodes) == 1
+    assert episodes[0]["episode_number"] == 2
+    assert episodes[0]["episode_name"] == "TBA"

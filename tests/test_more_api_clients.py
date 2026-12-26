@@ -103,8 +103,10 @@ def test_tvmaze_429_exhausted_and_http_date_retry_after(mock_get, mock_sleep):
     assert mock_get.call_count == 4
     assert mock_sleep.call_count == 3
     assert rate_limited.close.call_count == 3
-    # Backoff should be >= 1.5s on attempt 0 and grow with jitter.
+    # Exponential backoff grows with jitter across attempts.
     assert mock_sleep.call_args_list[0].args[0] >= 1.5
+    assert mock_sleep.call_args_list[1].args[0] >= 3.0
+    assert mock_sleep.call_args_list[2].args[0] >= 6.0
 
 
 @patch('api_clients.tvmaze_client.requests.Session.get')
@@ -135,6 +137,30 @@ def test_tmdb_get_show_details_caches(mock_get):
 
     assert first == second == {"id": 42, "name": "Cached TMDB Show"}
     assert mock_get.call_count == 1
+
+
+@patch('api_clients.tmdb_client.time.sleep')
+@patch('api_clients.tmdb_client.requests.get')
+def test_tmdb_retries_429_and_caches(mock_get, mock_sleep):
+    from api_clients import tmdb_client
+
+    rate_limited = MagicMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {"Retry-After": "0.2"}
+
+    ok_response = MagicMock()
+    ok_response.status_code = 200
+    ok_response.json.return_value = {"id": 77, "name": "Retried TMDB Show"}
+
+    mock_get.side_effect = [rate_limited, ok_response]
+
+    first = tmdb_client.get_show_details(77)
+    second = tmdb_client.get_show_details(77)
+
+    assert first == second == {"id": 77, "name": "Retried TMDB Show"}
+    assert mock_get.call_count == 2
+    rate_limited.close.assert_called_once()
+    mock_sleep.assert_called_once_with(0.2)
 
 # --- Yahoo Finance Tests ---
 
