@@ -202,6 +202,32 @@ def test_webhook_rate_limit_blocks_token_enumeration_by_ip(webhook_client):
         assert blocked.json == {"ok": False, "error": "rate_limited"}
 
 
+def test_webhook_rate_limit_ignores_spoofed_xff_from_direct_public_ip(webhook_client):
+    from bot import _WEBHOOK_RATE_BUCKETS
+
+    _WEBHOOK_RATE_BUCKETS.clear()
+    bot.db_manager.get_user_id_for_preference_value.return_value = None
+    with patch.object(config, "WEBHOOK_RATE_LIMIT_PER_MIN", 2):
+        # Direct public-IP client on port 5000 must not bypass per-IP rate limiting via X-Forwarded-For
+        for idx in range(2):
+            res = webhook_client.post(
+                f"/webhook/report/direct_probe_{idx}",
+                json={"content": "Hello"},
+                headers={"X-Forwarded-For": f"198.51.100.{idx}"},
+                environ_base={"REMOTE_ADDR": "203.0.113.50"},
+            )
+            assert res.status_code == 404
+
+        blocked = webhook_client.post(
+            "/webhook/report/direct_probe_2",
+            json={"content": "Hello"},
+            headers={"X-Forwarded-For": "198.51.100.99"},
+            environ_base={"REMOTE_ADDR": "203.0.113.50"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json == {"ok": False, "error": "rate_limited"}
+
+
 def test_rate_limit_evicts_when_bucket_cap_exceeded(monkeypatch):
     import bot as bot_mod
 

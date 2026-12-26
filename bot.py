@@ -12,6 +12,7 @@ from cogs.help import MyCustomHelpCommand, build_slash_help_embed # Import the c
 import asyncio
 import traceback # Added for detailed error logging
 import io
+import ipaddress
 import base64
 import re
 from flask import Flask, request, jsonify
@@ -84,15 +85,40 @@ def _rate_limit(key: str, limit: int, window_s: int) -> bool:
         bucket.append(now)
         return True
 
+_TRUSTED_PROXY_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy(addr: Optional[str]) -> bool:
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _TRUSTED_PROXY_NETWORKS)
+
+
 def _get_client_ip() -> str:
-    # Behind Caddy reverse proxy, the rightmost X-Forwarded-For entry is added
-    # by the trusted proxy and cannot be spoofed by the upstream client.
-    xff = request.headers.get("X-Forwarded-For", "")
-    if xff:
-        parts = [p.strip() for p in xff.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
-    return request.remote_addr or "unknown"
+    remote_addr = request.remote_addr or ""
+    # Only trust X-Forwarded-For when the immediate peer is a trusted local/Docker proxy
+    # (e.g. Caddy on bot-net). Behind Caddy, the rightmost entry is appended by Caddy and
+    # cannot be spoofed; direct public-IP requests on port 5000 must ignore X-Forwarded-For.
+    if _is_trusted_proxy(remote_addr):
+        xff = request.headers.get("X-Forwarded-For", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+    return remote_addr or "unknown"
 
 def _enable_dm_for_app_commands(bot: commands.Bot) -> None:
     """
