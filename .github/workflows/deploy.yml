@@ -205,3 +205,51 @@ jobs:
           docker logs --tail 40 caddy-proxy
           docker image prune -f
           '"
+
+      - name: Verify deployed endpoints
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          PUBLIC_BASE_URL: https://kamil-bot.duckdns.org
+        run: |
+          set -euo pipefail
+
+          wait_for_http_200() {
+            local url="$1"
+            local label="$2"
+            local attempts="${3:-18}"
+            local code="000"
+            for i in $(seq 1 "$attempts"); do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 8 "$url" || true)
+              if [ "$code" = "200" ]; then
+                echo "OK: $label returned HTTP 200 (attempt $i/$attempts)"
+                return 0
+              fi
+              echo "Waiting for $label (attempt $i/$attempts, HTTP $code)..."
+              sleep 5
+            done
+            echo "FAIL: $label did not return HTTP 200 (last HTTP $code)" >&2
+            return 1
+          }
+
+          verify_webhook_reachable() {
+            local url="$1"
+            local label="$2"
+            local code
+            code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 8 \
+              -X POST \
+              -H "Content-Type: application/json" \
+              -d '{"content":"deploy-smoke-probe"}' \
+              "$url" || true)
+            if [ "$code" = "404" ] || [ "$code" = "401" ]; then
+              echo "OK: $label reachable (HTTP $code for synthetic probe token)"
+              return 0
+            fi
+            echo "FAIL: $label unexpected HTTP $code (expected 404 or 401)" >&2
+            return 1
+          }
+
+          wait_for_http_200 "http://${OCI_HOST}:5000/health" "direct port 5000 /health" 12
+          wait_for_http_200 "${PUBLIC_BASE_URL}/health" "HTTPS /health" 12
+          wait_for_http_200 "${PUBLIC_BASE_URL}/ready" "HTTPS /ready" 18
+          verify_webhook_reachable "http://${OCI_HOST}:5000/webhook/report/__deploy_smoke_probe__" "direct port 5000 /webhook/report"
+          verify_webhook_reachable "${PUBLIC_BASE_URL}/webhook/report/__deploy_smoke_probe__" "HTTPS /webhook/report"

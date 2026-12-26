@@ -4,7 +4,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bot import ReportWebhookRequestHandler, _rate_limit, bot, flask_app, run_flask
+from bot import ReportWebhookRequestHandler, _is_trusted_proxy, _rate_limit, bot, flask_app, run_flask
 import config
 
 
@@ -54,6 +54,33 @@ def test_health_endpoint(webhook_client):
     res_health = webhook_client.get("/health")
     assert res_health.status_code == 200
     assert b"Bot is alive and kicking!" in res_health.data
+
+    # External uptime monitors frequently probe with HEAD requests
+    assert webhook_client.head("/").status_code == 200
+    assert webhook_client.head("/health").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("addr", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("::1", True),
+        ("10.0.0.5", True),
+        ("172.18.0.2", True),
+        ("192.168.1.10", True),
+        ("fd00::1", True),
+        ("::ffff:172.18.0.2", True),
+        ("152.70.173.194", False),
+        ("203.0.113.50", False),
+        ("8.8.8.8", False),
+        ("::ffff:8.8.8.8", False),
+        ("", False),
+        (None, False),
+        ("not-an-ip", False),
+    ],
+)
+def test_is_trusted_proxy_classification(addr, expected):
+    assert _is_trusted_proxy(addr) is expected
 
 
 def test_flask_uses_webhook_safe_access_logging(monkeypatch):
@@ -247,6 +274,27 @@ def test_rate_limit_evicts_when_bucket_cap_exceeded(monkeypatch):
     assert _rate_limit("attacker", limit=2, window_s=60) is False
 
 
+def test_webhook_report_accepts_direct_port_5000_and_caddy_proxy_requests(webhook_client):
+    with patch("asyncio.run_coroutine_threadsafe", side_effect=_close_coro_sched) as mock_sched:
+        direct_res = webhook_client.post(
+            "/webhook/report/direct_valid_token",
+            json={"content": "CI/CD notify over port 5000"},
+            environ_base={"REMOTE_ADDR": "203.0.113.50"},
+        )
+        assert direct_res.status_code == 202
+        assert direct_res.json == {"ok": True}
+
+        proxied_res = webhook_client.post(
+            "/webhook/report/caddy_valid_token",
+            json={"content": "CI/CD notify via Caddy HTTPS"},
+            headers={"X-Forwarded-For": "198.51.100.12"},
+            environ_base={"REMOTE_ADDR": "172.18.0.2"},
+        )
+        assert proxied_res.status_code == 202
+        assert proxied_res.json == {"ok": True}
+        assert mock_sched.call_count == 2
+
+
 def test_ready_endpoint_reflects_discord_and_db_state(webhook_client):
     bot.db_manager._execute_query.return_value = {"ok": 1}
     with patch.object(bot, "is_ready", return_value=False):
@@ -259,6 +307,12 @@ def test_ready_endpoint_reflects_discord_and_db_state(webhook_client):
         res_ready = webhook_client.get("/ready")
         assert res_ready.status_code == 200
         assert res_ready.json == {"ok": True, "discord_ready": True, "db_ok": True}
+
+    bot.db_manager._execute_query.side_effect = RuntimeError("db locked")
+    with patch.object(bot, "is_ready", return_value=True):
+        res_db_err = webhook_client.get("/ready")
+        assert res_db_err.status_code == 503
+        assert res_db_err.json == {"ok": False, "discord_ready": True, "db_ok": False}
 
 
 def test_slash_help_embed_overview_command_and_not_found():
